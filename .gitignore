@@ -1,0 +1,9 @@
+# 构建产物与本地配置。凭据(WiFi 密码等)只允许出现在本地配置里, 不得入库。
+firmware/build*/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/sdkconfig.local
+
+.vscode/
+*.swp
