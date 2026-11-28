@@ -7,3 +7,8 @@ firmware/sdkconfig.local
 
 .vscode/
 *.swp
+
+# Python 缓存 / 会话产物
+__pycache__/
+*.pyc
+.zcode/

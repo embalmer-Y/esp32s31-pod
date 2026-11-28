@@ -1,0 +1,124 @@
+menu "esp-pod Configuration"
+
+    # esp-pod 只支持一块板(鱼鹰 FAKE POD NANO PRO), 板级常量在 boardcfg, 这里没有板卡选择。
+
+    # ============ 开发期调试 ============
+    config ESP_POD_CONSOLE_WAIT_MS
+        int "开机多等一会儿再往下走(给主机时间重新打开 USB 控制台; 0=不等)"
+        default 0
+        range 0 5000
+        help
+            USB-Serial/JTAG 控制台的固有限制: 芯片复位到主机重新枚举并打开端口
+            之间(约 0.2~0.5s)的日志会丢, 而 PSRAM/板级外设的初始化日志恰好在这段。
+            设为非 0 时 app_main 开头固定等待这么多毫秒(调试取 800)。只用于板级
+            调试(写进本地 sdkconfig), 入库默认 0 —— 否则每次上电都白等。
+
+    config ESP_POD_AUDIO_DEBUG
+        bool "音频链路调试日志(每 10s 一次: 输出峰值幅度/各音源缓冲水位)"
+        default n
+
+    # ============ 显示 ============
+    config ESP_POD_LCD_PIXEL_CLOCK_HZ
+        int "QSPI 像素时钟(Hz)"
+        default 40000000
+        help
+            40MHz 是同面板 IC 在旧核心板上的已验证值(厂商对 QSPI 的参考值是 80MHz,
+            点亮稳定后再提)。屏不亮时可先用 10MHz 排除时序问题。
+
+    config ESP_POD_LCD_H_RES
+        int "面板水平分辨率"
+        default 460
+
+    config ESP_POD_LCD_V_RES
+        int "面板垂直分辨率"
+        default 460
+
+    config ESP_POD_LCD_BRIGHTNESS
+        int "屏幕亮度(0-100; AMOLED 写寄存器, 无背光)"
+        default 80
+        range 0 100
+
+    config ESP_POD_BOOT_BARS_HOLD_MS
+        int "开机首亮彩条停留时长(ms; 0=不停顿, 直接进界面)"
+        default 0
+        range 0 10000
+        help
+            显示驱动会先画一帧六色彩条(像素通路的第一手证据), 随后被界面第一帧覆盖。
+            esp-cube 最后一个在 Pod 上验证能显示的镜像在这里停 3 秒; 不带停顿的启动
+            是 esp-pod M0 的验证重点。如果屏幕不亮, 把它调回 3000 重编重烧, 即可区分
+            "停顿是不是必要条件"。平时保持 0(开机不该看到彩条停住)。
+
+    # ============ 音频 ============
+    config ESP_POD_MIXER_RATE
+        int "混音引擎采样率(Hz)"
+        default 48000
+        range 48000 48000
+        help
+            本板 CS43131 走板载 24.576MHz 晶振直通, 只支持 48k 家族。
+
+    config ESP_POD_DEFAULT_VOLUME
+        int "默认音量(0-100)"
+        default 45
+        range 0 100
+
+    config ESP_POD_DAC_IDLE_PD_MS
+        int "DAC 空闲下电: 混音连续静音多少毫秒后关掉耳机放大器与串行接口(0=关闭)"
+        default 3000
+        range 0 600000
+        help
+            省电: 无声 3 秒后按手册 pop-free 序列下电, 来信号自动上电(开头约 20ms
+            被静音, 等同淡入)。下电/唤醒时序的实际听感没有验证过 —— 排查"耳机不出
+            声/爆音"时设为 0(耳机常开)即可把这段状态机排除在外。
+
+    # ============ 联网 ============
+    config ESP_POD_NET_BOOT_TIMEOUT_MS
+        int "开机后多久还没连上 WiFi 就开配网窗口(毫秒; 仅当 NVS 里已有凭据)"
+        default 30000
+        range 5000 600000
+        help
+            设备里存着 WiFi 凭据、但开机这么久还没拿到 IP(换了路由器/改了密码/不在家):
+            开配网窗口让用户有机会重新配(DESIGN.md §5.1 "或开机连不上")。窗口期间 STA
+            不再自动重连; 窗口超时关闭后恢复。取值是"正常连接所需时间"与"用户愿意等多久"
+            之间的折中: 30 秒足够穿过大多数路由器的关联 + DHCP。
+
+    # ============ 配网(M1; DESIGN.md §5.1) ============
+    config ESP_POD_PROV_CONNECT_TIMEOUT_MS
+        int "配网: 手机提交 WiFi 后, 等连接结果多久算失败(毫秒)"
+        default 20000
+        range 5000 60000
+        help
+            一次试连只发一次连接请求。密码错、找不到热点通常几秒内就有结果; 这里是兜底
+            (比如路由器一直不应答)。手机网页的提示文案里写了"最多 20 秒", 改大时记得一起改
+            (components/app_prov_web/prov_page.c)。
+
+    config ESP_POD_PROV_WINDOW_TIMEOUT_MS
+        int "配网: 开机连不上而开的窗口, 多久没人来就自动关(毫秒; 0=不自动关)"
+        default 600000
+        range 0 7200000
+        help
+            只对"NVS 里已有凭据、但开机连不上"的情形生效: 设备发热点等人来配, 这么久没有
+            任何请求就关掉热点, 回去继续用原来的凭据重连(省电)。首次配网(没有凭据)的窗口
+            不会自动关 —— 否则设备既没网也没热点。0 = 不自动关。
+
+    # ============ 网易云登录(M2; DESIGN.md §5.2) ============
+    config ESP_POD_NCM_LOGIN_PLAIN_API
+        bool "网易云登录三个接口走明文 api + 官方客户端请求样式(默认开)"
+        default y
+        help
+            y(默认): 取二维码 key / 查扫码状态 / 账号信息走不带加密的明文 api(路径是 /api/…), 请求头
+            照官方客户端的样子(iPhone 客户端的 UA + os=pc 那一组 cookie, 登录后带上 MUSIC_U)。
+            n: 改走 weapi 加密 + 网页端的请求样式(浏览器 UA、不带 cookie)。
+
+            为什么默认是 y: 2026-11-28 用户实测, weapi 版取码和轮询都通, 但扫码后服务器回 8821
+            (风控: "需要行为验证码验证"), 连续两次; 公开 issue(YesPlayMusic #2493)记录了同样的
+            现象, 并报告改走"interface.music.163.com 的明文 api + type=3"后登录成功。详见
+            docs/开发台账.md 批次 M2。
+
+    # ============ 时区 ============
+    config ESP_POD_TZ
+        string "时区(POSIX TZ 字符串)"
+        default "CST-8"
+        help
+            日志时间、RTC 里存的墙钟、界面显示都按它。默认中国标准时间(UTC+8)。
+
+endmenu

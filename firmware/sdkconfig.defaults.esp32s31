@@ -1,0 +1,43 @@
+# ============ esp-pod ESP32-S31 目标叠加(鱼鹰 FAKE POD NANO PRO) ============
+# 内存策略沿用 esp-cube 在本板上的实测口径(2026-11-28 首板, docs/内存预算表)。
+
+CONFIG_IDF_TARGET="esp32s31"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_320=y
+CONFIG_MAIN_TASK_STACK_SIZE=8192
+
+# ---- 控制台: UART0 主(引脚未引出)+ USB-Serial/JTAG 副。日志镜像到 USB;
+# CLI 输入只走 USB-Serial/JTAG ----
+CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
+
+# ---- PSRAM: 封装内 Octal 16MB(首板实测 16MB (AP)) ----
+CONFIG_SPIRAM_MODE_OCT=y
+# 堆策略: S31 内部 SRAM 仅 492KB 且与 IRAM 共用, 静态缓冲迁 PSRAM 后留给堆 ~200KB,
+# WiFi/TLS/LVGL 都从这里拿。ALWAYSINTERNAL=0: 普通 malloc 一律优先 PSRAM, 失败回退内部
+# (DMA/内部专属分配都显式带 caps, 不受本阈值影响)。首板实测可用。
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+# 任务栈可放 PSRAM(player/ncm 任务的前提; M3 起用)
+CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+
+# ---- 分区表(S31 布局: 表在默认 0x8000) ----
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ---- WiFi 缓冲: 动态 32→12(esp-cube 口径: 释放约 60KB 内部 DMA RAM, 显示 SPI 与之
+# 竞争; 音频流下行 ~256kbps 足够) ----
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=12
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=12
+# ---- TLS 内存挪 PSRAM: mbedtls 改用 calloc → 落点随堆策略进 PSRAM ----
+# 注意: S31 上【不要】开 SPIRAM_TRY_ALLOCATE_WIFI_LWIP —— 它把 WiFi 收发缓冲切到
+# "大而常驻"口径, 而 S31 的 WiFi DMA 缓冲必须留内部 RAM, 反而多吃内部。
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# 首版不开蓝牙(DESIGN.md §4.4: 省内部 RAM)。注意: 软件共存模块(esp_coex)在 IDF 里
+# 默认仍会链接进来(2026-11-28 map 实测: 内部 RAM 仅约 870B, 其余 6KB 代码在 Flash),
+# 不值得为此引入变量, 保持默认。
+# WiFi 的 IRAM 优化(ESP_WIFI_IRAM_OPT / ESP_WIFI_RX_IRAM_OPT)保持 IDF 默认 y, 与 esp-cube
+# 首板实测配置一致: WiFi 库占 IRAM 约 19.5KB(map 实测)。关闭可省 >10KB IRAM 但降吞吐 ——
+# 内部 RAM 吃紧时再实测取舍。
+
+# ---- 任务观测(只加代码, 运行期零开销): CLI `tasks` 要用 uxTaskGetSystemState 读
+# 各任务栈高水位 —— M0 实测任务栈是否够全靠它(docs/内存预算表) ----
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y

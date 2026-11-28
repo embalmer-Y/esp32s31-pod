@@ -1,0 +1,413 @@
+/*
+ * ui_port_esp.c —— ui_model.h 的设备后端(L5 装配层实现)
+ *
+ * 搬自 esp-cube main/ui_port_esp.c(2026-11-28), 保留: 模型快照 + 事件总线订阅 + 触摸输入
+ * 设备 + 音量/亮度控制。去掉电台/蓝牙/AI/表情/助理相关(DESIGN.md §7.1: "触摸接入 LVGL:
+ * 只抄这一段")。M1 新增: 配网窗口事件 → 快照(热点名/密码/状态) + 生成配网页地址的二维码;
+ * 每秒采集 WiFi 链路信息(热点名/信号/IP); 当前页面由 main/flow.c 决定并经本文件写入。
+ *
+ * 职责(契约见 app_ui/ui/ui_model.h):
+ *   - 订阅事件总线 → 更新快照; int/bool/枚举字段按原子读写;
+ *   - 【字符串与二维码指针】的写入与 LVGL 任务互斥: UI 起来之后必须持 LVGL 锁 —— 但事件
+ *     回调所在的任务不能被渲染阻塞, 所以只用"拿不到就等下一次"的不等待锁;
+ *   - ui_ctl_* 控制 → 转发 audio_mixer / drv_display;
+ *   - 触摸轮询: 每 16ms 读一次 CST820, 喂给 LVGL 输入设备, 同时喂给页面层画跟随圆点。
+ *
+ * 快照单写者: 本文件。UI 任务只读轮询。
+ */
+#include "ui_model.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "cubecore.h"
+#include "audio_mixer.h"
+#include "app_board.h"
+#include "app_net.h"
+#include "app_storage.h"
+#include "app_ui.h"
+#include "app_prov_web.h"
+#include "app_session.h"
+#include "drv_display.h"
+#include "drv_touch.h"
+#include "drv_board.h"
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
+#include "ui_port_esp.h"
+
+static const char *TAG = "uiport";
+
+static ui_model_t s_model;                 /* 单写者快照(本文件) */
+static volatile bool s_ui_ready;           /* LVGL 已启动: 之后写字符串要持锁 */
+
+/* 配网页地址的二维码: 模块位图(1 位/模块), PSRAM 懒分配 */
+static uint8_t *s_qr_bits;
+static uint8_t s_qr_size;
+
+/* ---- 快照写入(字符串与 LVGL 任务互斥) ----
+ * UI 没起来之前没有并发读者, 直接写; 起来之后只在不等待的情况下抢锁, 抢不到就放弃这一笔
+ * (调用方多半会再来: 事件会重发、链路信息每秒刷新) */
+static bool lock_model(void)
+{
+    return !s_ui_ready || lvgl_port_lock(0);
+}
+
+static void unlock_model(void)
+{
+    if (s_ui_ready) lvgl_port_unlock();
+}
+
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (src == NULL) src = "";
+    strncpy(dst, src, cap - 1);
+    dst[cap - 1] = 0;
+}
+
+/* 界面契约里的登录状态与事件总线上的必须是同一套数值(转成 int 比较: 不同枚举类型直接比较
+ * 会被编译器警告) */
+#define UI_SAME(a, b) ((int)(a) == (int)(b))
+_Static_assert(UI_SAME(UI_LOGIN_OFFLINE, CUBE_LOGIN_OFFLINE) && UI_SAME(UI_LOGIN_CHECKING, CUBE_LOGIN_CHECKING) &&
+               UI_SAME(UI_LOGIN_LOGGED_IN, CUBE_LOGIN_LOGGED_IN) &&
+               UI_SAME(UI_LOGIN_GETTING_QR, CUBE_LOGIN_GETTING_QR) &&
+               UI_SAME(UI_LOGIN_WAIT_SCAN, CUBE_LOGIN_WAIT_SCAN) && UI_SAME(UI_LOGIN_SCANNED, CUBE_LOGIN_SCANNED) &&
+               UI_SAME(UI_LOGIN_EXPIRED, CUBE_LOGIN_EXPIRED) &&
+               UI_SAME(UI_LOGIN_CONFIRMING, CUBE_LOGIN_CONFIRMING) && UI_SAME(UI_LOGIN_ERROR, CUBE_LOGIN_ERROR) &&
+               UI_SAME(UI_LOGIN_BLOCKED, CUBE_LOGIN_BLOCKED) &&
+               UI_SAME(UI_LOGIN_COOKIE_BAD, CUBE_LOGIN_COOKIE_BAD),
+               "ui_login_state_t 与 cube_login_state_t 的数值必须一致");
+#undef UI_SAME
+
+static bool s_login_dirty = true;          /* 登录快照还没同步进模型 */
+
+/* 把登录态组件的快照整体抄进模型(状态 / 文案 / 昵称 / 二维码)。登录事件只在状态变化时发
+ * 一次, 丢一条屏幕就会停在旧状态上, 所以: 事件里允许短暂等锁; 等不到就留着 dirty,
+ * 由 1 秒节拍再抄一遍 */
+static void sync_login(bool can_wait)
+{
+    uint8_t state = app_session_state();
+    const uint8_t *bits = NULL;
+    uint8_t qrn = 0;
+    app_session_qr(&bits, &qrn);
+    bool qr_on = (state == CUBE_LOGIN_WAIT_SCAN || state == CUBE_LOGIN_SCANNED);
+    if (!(can_wait ? (!s_ui_ready || lvgl_port_lock(pdMS_TO_TICKS(200))) : lock_model())) return;
+    s_model.login = (ui_login_state_t)state;
+    s_model.login_can_refresh = app_session_can_refresh();
+    app_session_state_text(s_model.login_msg, sizeof(s_model.login_msg));
+    copy_str(s_model.login_nick, sizeof(s_model.login_nick), app_session_nickname());
+    s_model.login_uid = app_session_uid();
+    s_model.login_qr = qr_on ? bits : NULL;
+    s_model.login_qr_size = qrn;
+    unlock_model();
+    s_login_dirty = false;
+}
+
+/* 生成配网页地址的二维码位图(DESIGN.md §5.1: 屏上的二维码指向 http://192.168.4.1)。
+ * 位序与 ui_model.h 的约定一致: 模块 (x, y) → 第 (y*n+x)/8 字节的第 7-(y*n+x)%8 位 */
+static void make_prov_qr(void)
+{
+    uint8_t *bits = cube_psram_static((void **)&s_qr_bits, 512);
+    if (bits == NULL) return;
+    uint8_t n = 0;
+    if (!cube_qr_encode(app_prov_web_url(), bits, 512, &n)) {
+        ESP_LOGE(TAG, "qrcode encode failed for provisioning url");
+        return;
+    }
+    s_qr_size = n;
+    ESP_LOGI(TAG, "provisioning QR: %dx%d modules (%s)", n, n, app_prov_web_url());
+}
+
+/* ---- 事件回调(发布者任务上下文: 只改标量或短小字符串, 不阻塞) ---- */
+static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ctx)
+{
+    (void)ctx;
+    switch (id) {
+    case CUBE_EVT_VOLUME_CHANGED:
+        if (data != NULL && len == sizeof(int)) s_model.volume = *(const int *)data;
+        break;
+    case CUBE_EVT_BATTERY:
+        if (data != NULL && len == sizeof(cube_battery_t)) {
+            const cube_battery_t *b = (const cube_battery_t *)data;
+            s_model.battery_pct = b->percent;
+            s_model.battery_state = b->state;
+        }
+        break;
+    case CUBE_EVT_WIFI_CONNECTED:
+        s_model.net = UI_NET_UP;
+        break;
+    case CUBE_EVT_WIFI_DISCONNECTED:
+        /* 开/关热点也会产生一次断开通知: 已有凭据的设备此时是"正在重连" */
+        if (s_model.net != UI_NET_OFF) s_model.net = UI_NET_CONNECTING;
+        break;
+    case CUBE_EVT_SD_READY:
+        s_model.sd_ok = true;
+        break;
+    case CUBE_EVT_PROV: {
+        const cube_prov_evt_t *e = (const cube_prov_evt_t *)data;
+        if (data == NULL || len != sizeof(*e)) break;
+        if (e->state == CUBE_PROV_STOPPED) {
+            if (lock_model()) {
+                s_model.prov_state = UI_PROV_STOPPED;
+                s_model.prov_msg[0] = 0;
+                s_model.prov_qr = NULL;
+                unlock_model();
+            }
+            break;
+        }
+        /* 窗口开着: 取热点名/密码(显示在屏上的一次性信息), 首次顺手生成二维码 */
+        app_prov_web_ap_t ap;
+        char ssid[33] = "";
+        char pass[12] = "";
+        if (app_prov_web_ap_info(&ap)) {
+            copy_str(ssid, sizeof(ssid), ap.ssid);
+            copy_str(pass, sizeof(pass), ap.password);
+        }
+        if (s_qr_bits == NULL) make_prov_qr();
+        if (lock_model()) {
+            s_model.prov_state = (ui_prov_state_t)e->state;
+            copy_str(s_model.prov_ssid, sizeof(s_model.prov_ssid), ssid);
+            copy_str(s_model.prov_pass, sizeof(s_model.prov_pass), pass);
+            copy_str(s_model.prov_msg, sizeof(s_model.prov_msg), e->msg);
+            s_model.prov_qr = s_qr_bits;
+            s_model.prov_qr_size = s_qr_size;
+            unlock_model();
+        }
+        break;
+    }
+    case CUBE_EVT_LOGIN:
+        if (data == NULL || len != sizeof(cube_login_evt_t)) break;
+        sync_login(true);
+        break;
+    default:
+        break;
+    }
+}
+
+/* ---- 1s 节拍(esp_timer 任务上下文): 轮询没有事件可依赖的状态 ---- */
+static void port_tick_cb(void *arg)
+{
+    (void)arg;
+    s_model.sd_ok = app_storage_ok();
+    if (s_model.net != UI_NET_OFF && !app_net_is_up()) {
+        s_model.net = UI_NET_CONNECTING;
+    }
+    s_model.time_synced = app_board_time_synced();
+
+    /* 登录快照: 上次没抄成(等不到锁)的在这里补 */
+    if (s_login_dirty) sync_login(false);
+
+    /* WiFi 链路信息: 只在联网状态页用得到才读(WiFi 驱动的查询放在定时器任务里, 越少越好) */
+    if (s_model.net != UI_NET_OFF) {
+        app_net_link_t link;
+        (void)app_net_link_info(&link);
+        if (lock_model()) {
+            copy_str(s_model.net_ssid, sizeof(s_model.net_ssid), link.ssid);
+            s_model.net_rssi = link.rssi;
+            copy_str(s_model.net_ip, sizeof(s_model.net_ip), link.ip);
+            unlock_model();
+        }
+    }
+}
+
+/* ---- 初始化(main 在 app_ui_start 之前调用) ---- */
+esp_err_t ui_port_init(void)
+{
+    memset(&s_model, 0, sizeof(s_model));
+    s_model.volume = audio_mixer_get_master_volume();
+    s_model.brightness = CONFIG_ESP_POD_LCD_BRIGHTNESS;
+    s_model.battery_pct = 0xFF;
+    s_model.net = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
+    s_model.page = UI_PAGE_NET;
+    s_model.net_rssi = 127;
+
+    cube_battery_t b;
+    if (app_board_battery(&b)) {
+        s_model.battery_pct = b.percent;
+        s_model.battery_state = b.state;
+    }
+    s_model.sd_ok = app_storage_ok();
+    s_model.time_synced = app_board_time_synced();
+
+    esp_err_t err = cube_event_subscribe(port_evt_cb, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "evt subscribe: %s", esp_err_to_name(err));
+        return err;
+    }
+    esp_timer_handle_t tick;
+    const esp_timer_create_args_t ta = {
+        .name = "uiport_tick", .callback = port_tick_cb,
+    };
+    err = esp_timer_create(&ta, &tick);
+    if (err == ESP_OK) err = esp_timer_start_periodic(tick, 1000000);
+    if (err != ESP_OK) ESP_LOGW(TAG, "tick timer: %s", esp_err_to_name(err));
+
+    ESP_LOGI(TAG, "ui_port ready (vol=%d net=%d)", s_model.volume, (int)s_model.net);
+    return err;
+}
+
+/* ---- 页面与 UI 就绪(装配层 main/flow.c 调用) ---- */
+void ui_port_set_page(ui_page_t page)
+{
+    /* 页面切换不能丢(调用方多是事件回调, 只发一次): 短暂等锁 */
+    if (!s_ui_ready || lvgl_port_lock(pdMS_TO_TICKS(500))) {
+        bool changed = (s_model.page != page);
+        s_model.page = page;
+        unlock_model();
+        if (changed) ESP_LOGI(TAG, "page -> %d", (int)page);
+    } else {
+        ESP_LOGW(TAG, "page -> %d: lvgl lock timeout", (int)page);
+    }
+}
+
+void ui_port_ui_ready(void)
+{
+    s_ui_ready = true;
+}
+
+/* ================= 触摸(LVGL pointer indev; 轮询读数) ================= */
+static esp_lcd_touch_handle_t s_tp;
+static int16_t s_last_x, s_last_y;
+static bool s_tp_down;
+static volatile bool s_tp_log = true;      /* 按下/松开边沿日志(首板校准期常开, M4 关) */
+static uint32_t s_tp_read_fail;            /* I2C 读失败累计 */
+
+/* 在 LVGL 任务上下文、持 LVGL 锁时被调用(esp_lvgl_port 的任务循环) */
+static void tp_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    if (s_tp == NULL) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    /* ① 读芯片。失败时按"松开"处理 —— 不沿用上一次的触点(否则 I2C 一出错触点就卡住) */
+    esp_err_t err = esp_lcd_touch_read_data(s_tp);
+    if (err != ESP_OK) {
+        s_tp_read_fail++;
+        if (s_tp_read_fail == 1 || s_tp_read_fail % 500 == 0) {
+            ESP_LOGW(TAG, "touch read failed (%s, %u times)", esp_err_to_name(err),
+                     (unsigned)s_tp_read_fail);
+        }
+        if (s_tp_down) {
+            s_tp_down = false;
+            app_ui_touch(false, s_last_x, s_last_y);
+        }
+        data->point.x = s_last_x;
+        data->point.y = s_last_y;
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+    /* 原始坐标(方向变换前), 只用于校准日志 */
+    uint16_t raw_x = 0, raw_y = 0;
+    portENTER_CRITICAL(&s_tp->data.lock);
+    if (s_tp->data.points > 0) {
+        raw_x = s_tp->data.coords[0].x;
+        raw_y = s_tp->data.coords[0].y;
+    }
+    portEXIT_CRITICAL(&s_tp->data.lock);
+
+    /* ② 变换后的屏幕坐标(esp_lcd_touch 按 BOARD_TP_* 做软件方向变换) */
+    esp_lcd_touch_point_data_t pt[1];
+    uint8_t n = 0;
+    bool pressed = esp_lcd_touch_get_data(s_tp, pt, &n, 1) == ESP_OK && n > 0;
+    if (pressed) {
+        s_last_x = (int16_t)pt[0].x;
+        s_last_y = (int16_t)pt[0].y;
+    }
+    if (pressed != s_tp_down) {
+        s_tp_down = pressed;
+        if (s_tp_log) {
+            if (pressed) {
+                ESP_LOGI(TAG, "TP down raw=(%u,%u) -> screen=(%d,%d)", (unsigned)raw_x,
+                         (unsigned)raw_y, (int)s_last_x, (int)s_last_y);
+            } else {
+                /* 松开时芯片不报坐标(raw 无意义), 只打最后按住的位置 */
+                ESP_LOGI(TAG, "TP up last=(%d,%d)", (int)s_last_x, (int)s_last_y);
+            }
+        }
+        /* 边沿才喂页面层: 松开时用最后按住的坐标画留痕点 */
+        app_ui_touch(pressed, s_last_x, s_last_y);
+    } else if (pressed) {
+        app_ui_touch(true, s_last_x, s_last_y);   /* 按住拖动: 每拍更新圆点 */
+    }
+    data->point.x = s_last_x;
+    data->point.y = s_last_y;
+    data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+esp_err_t ui_port_touch_start(void)
+{
+    /* 系统总线由 drv_board 持有(PMIC/RTC 同线) */
+    esp_err_t err = drv_touch_start(drv_board_i2c_bus());
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "touch degraded: %s", esp_err_to_name(err));
+        return err;                          /* UI 无触摸仍完整(CLI 通道) */
+    }
+    s_tp = drv_touch_handle();
+    if (!lvgl_port_lock(100)) return ESP_ERR_TIMEOUT;
+    lv_indev_t *in = lv_indev_create();
+    lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(in, tp_read_cb);
+    lv_indev_set_display(in, lv_display_get_default());
+    lv_indev_set_mode(in, LV_INDEV_MODE_TIMER);
+    lv_timer_set_period(lv_indev_get_read_timer(in), 16);  /* ~60Hz 跟手 */
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "touch indev up");
+    return ESP_OK;
+}
+
+/* ---- CLI 排障: 立即读一拍; 边沿日志开关 ---- */
+esp_err_t ui_port_touch_sample(drv_touch_sample_t *out)
+{
+    return drv_touch_sample(out);
+}
+
+void ui_port_touch_log(bool on)
+{
+    s_tp_log = on;
+}
+
+bool ui_port_touch_log_enabled(void)
+{
+    return s_tp_log;
+}
+
+uint32_t ui_port_touch_fail_count(void)
+{
+    return s_tp_read_fail;
+}
+
+/* ---- ui_model.h 契约实现 ---- */
+const ui_model_t *ui_model(void)
+{
+    return &s_model;
+}
+
+void ui_ctl_set_volume(int percent)
+{
+    audio_mixer_set_master_volume(percent);
+}
+
+/* 亮度: 面板命令与 LVGL 刷屏共用 SPI 总线, 必须持 LVGL 锁(esp_lvgl_port 的锁是递归
+ * 互斥量, 在 LVGL 任务自己的回调里再锁一次不死锁) */
+void ui_ctl_set_brightness(int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
+        drv_display_set_brightness(percent);
+        lvgl_port_unlock();
+        s_model.brightness = percent;
+    } else {
+        ESP_LOGW(TAG, "brightness: lvgl lock timeout");
+    }
+}
+
+/* 用户点了"刷新二维码"(LVGL 任务里被调): 转给登录态任务 */
+void ui_ctl_login_refresh(void)
+{
+    app_session_refresh_qr();
+}

@@ -1,0 +1,16 @@
+## esp-pod 托管依赖(ESP Component Registry; 放在 main/ —— IDF v6.1.1 只认组件目录里的清单)。
+## 版本与 esp-cube 在首板上实测的版本
+## 逐一对齐(esp-cube firmware/dependencies.lock, 2026-11-28), 用精确版本钉住,
+## 避免被自动升级到没验证过的新版本。许可核对见 docs/vendor-licenses.md。
+dependencies:
+  idf: ">=6.0,<7.0"
+  # AMOLED 驱动 IC CO5300(2寸 460x460 面板, QSPI 接口)
+  espressif/esp_lcd_co5300: "==2.2.0"
+  # LVGL9 移植层(任务/缓冲/刷新管理)
+  espressif/esp_lvgl_port: "==2.9.0"
+  lvgl/lvgl: "==9.6.0"
+  # 触摸抽象层(CST820 驱动 vendored 在 components/drv_touch, 依赖它)
+  espressif/esp_lcd_touch: "==1.2.1"
+  # cJSON: IDF v6.1.1 已不再自带(乐鑫移到了组件管理器; DESIGN.md §4.4 已据此更正)。
+  # 与 esp-cube 同一约束, 版本以 dependencies.lock 锁定
+  espressif/cjson: "==1.7.19~2"

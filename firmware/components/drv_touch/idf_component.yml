@@ -1,0 +1,9 @@
+## drv_touch 组件清单(esp-pod)
+## 内含 kodediy/esp_lcd_touch_cst820 v1.0.1 的原样拷贝(Apache-2.0), 其版权声明与
+## 许可全文保留在 esp_lcd_touch_cst820.c / .h 文件头和同目录 license.txt。
+## 这里只声明它对乐鑫 esp_lcd_touch 的运行依赖(版本要求照原组件)。
+dependencies:
+  idf: ">=5.0.0"
+  esp_lcd_touch:
+    version: "^1.0.4"
+    public: true

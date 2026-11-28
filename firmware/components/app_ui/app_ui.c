@@ -1,0 +1,79 @@
+/*
+ * app_ui.c —— LVGL 集成与显示绑定(L4 表现层装配)
+ *
+ * esp_lvgl_port 负责: LVGL 任务(固定 core1)/tick/flush 到 esp_lcd 面板。
+ * 本文件只做装配; 页面内容在 ui/ui_pages.c(平台无关, 只依赖 ui_model.h 与 LVGL)。
+ * 显示句柄由 main 注入(DESIGN.md §4.1: L4 不依赖 drv_display)。
+ * 搬自 esp-cube app_ui.c(2026-11-28, 在 Pod 上经 VBUS 电压旁证刷屏通路正常), 只留
+ * QSPI 这套绑定(去掉 MIPI-DSI 分支)。
+ */
+#include "app_ui.h"
+#include "ui_pages.h"
+
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+
+static const char *TAG = "ui";
+
+esp_err_t app_ui_start(const app_ui_boot_cfg_t *cfg)
+{
+    ESP_RETURN_ON_FALSE(cfg != NULL && cfg->io_handle != NULL &&
+                        cfg->panel_handle != NULL, ESP_ERR_INVALID_ARG,
+                        TAG, "boot cfg");
+
+    /* ---- 1. LVGL 运行环境 ----
+     * v2.9 的任务参数在结构体里(Kconfig 已无效): 栈/优先级/绑核由装配层注入。
+     * 栈 caps=INTERNAL|DMA: 精确排除 RTCRAM(esp-cube 首板教训: PIE 栈落 RTCRAM 的
+     * 不变量; esp-pod 不用 PIE, 保持已验证口径)。 */
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_priority = cfg->lvgl_priority;
+    lvgl_cfg.task_stack = cfg->lvgl_stack;
+    lvgl_cfg.task_affinity = cfg->lvgl_core;
+    lvgl_cfg.task_stack_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    lvgl_cfg.timer_period_ms = 5;
+    ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl port init");
+
+    /* ---- 2. 显示设备绑定 ----
+     * full_refresh=1 每次提交整帧(坐标天然偶对齐, 满足 CO5300 约束);
+     * swap_bytes=1: QSPI 按大端发送 RGB565; 缓冲 2×460×460×2B≈846KB 落 PSRAM。 */
+    lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = (esp_lcd_panel_io_handle_t)cfg->io_handle,
+        .panel_handle = (esp_lcd_panel_handle_t)cfg->panel_handle,
+        .buffer_size = (uint32_t)cfg->h_res * cfg->v_res,  /* 全帧像素(RGB565) */
+        .double_buffer = true,
+        .hres = (uint32_t)cfg->h_res,
+        .vres = (uint32_t)cfg->v_res,
+        .color_format = LV_COLOR_FORMAT_RGB565,
+        .flags = {
+            .buff_spiram = true,
+            .buff_dma = false,
+            .swap_bytes = true,          /* 帧序异常时优先核对此项 */
+            .full_refresh = true,
+        },
+    };
+    lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
+    ESP_RETURN_ON_FALSE(disp != NULL, ESP_FAIL, TAG, "add disp");
+
+    /* ---- 3. 页面构建 ---- */
+    lvgl_port_lock(0);
+    ui_pages_create(cfg->h_res, cfg->v_res);
+    lvgl_port_unlock();
+
+    ESP_LOGI(TAG, "LVGL UI started (%dx%d, full-frame double buffer in PSRAM)",
+             cfg->h_res, cfg->v_res);
+    return ESP_OK;
+}
+
+void app_ui_touch(bool pressed, int x, int y)
+{
+    ui_pages_touch(pressed, x, y);
+}
+
+void app_ui_refresh(void)
+{
+    ui_pages_refresh();
+}
