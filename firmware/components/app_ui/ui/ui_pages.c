@@ -4,6 +4,7 @@
  * M0 时这里直接画触摸测试页; M1 起有多个页面(DESIGN.md §2: 配网页 → 登录页 → 主页),
  * 改成管理器: 开机把所有页面都建好, 在 LVGL 定时器里轮询 ui_model().page 决定显示哪个。
  * M2 加入登录页, 以及两个页面都要用的胶囊按钮; 画二维码挪到 ui_qr_draw.c(便于宿主测试)。
+ * M3 加入主页(歌单列表 + 迷你播放条, ui_page_home.c)。
  */
 #include "ui_pages.h"
 
@@ -16,9 +17,9 @@
 
 #define UI_POLL_MS 200            /* 轮询数据模型的周期 */
 
-enum { UI_PAGE_COUNT = 4 };
+enum { UI_PAGE_COUNT = 5 };
 static const ui_page_ops_t *const PAGES[UI_PAGE_COUNT] = {
-    &ui_page_touch_test, &ui_page_prov, &ui_page_net, &ui_page_login,
+    &ui_page_touch_test, &ui_page_prov, &ui_page_net, &ui_page_login, &ui_page_home,
 };
 static lv_obj_t *s_root[UI_PAGE_COUNT];
 static ui_page_t s_shown;

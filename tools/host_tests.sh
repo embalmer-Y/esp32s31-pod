@@ -60,6 +60,14 @@ echo "== 网易云登录态判定逻辑( app_session/session_logic.c ) =="
 run test_session_logic /tmp/esp-pod-test_session_logic -I "$C/app_session" -I "$C/app_ncm/include" \
     "$C/app_session/test/test_session_logic.c" "$C/app_session/session_logic.c"
 
+echo "== 播放器小图标( app_ui/ui_icons.c, 纯像素 ) =="
+run test_icons /tmp/esp-pod-test_icons -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_icons.c" "$C/app_ui/ui/ui_icons.c"
+
+echo "== 播放器判定逻辑( app_player/player_logic.c ) =="
+run test_player_logic /tmp/esp-pod-test_player_logic -I "$C/app_player/include" -I "$C/app_ncm/include" \
+    "$C/app_player/test/test_player_logic.c" "$C/app_player/player_logic.c"
+
 echo "== 二维码编码库( qrcodegen, vendored ) =="
 QRDIR=/tmp/esp-pod-qr
 rm -rf "$QRDIR" && mkdir -p "$QRDIR"

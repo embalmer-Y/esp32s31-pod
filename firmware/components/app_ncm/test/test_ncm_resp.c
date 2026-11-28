@@ -22,6 +22,9 @@
  * 往罐里加与名字一览); 风控返回码(8821 / -462 / 8810 单独一类、不取 cookie;
  * 说明文字 / 验证地址 / 验证类型的提取, 控制字符与截断); 账号信息(已登录取昵称与 uid、
  * userId 缺失时取 account.id、未登录的实测形态、301、昵称缺失、昵称按字符边界截断、坏 JSON)。
+ * M3: 歌单列表(specialType 5 → 名字像 → 第一个; 字符串型字段; 坏情形)、歌单详情的全部歌曲 id(没有 id 的
+ * 条目跳过、放不下、trackCount)、歌曲详情(songs + privileges 按 id 对应、可播性、老形态 artists、超长截断、
+ * skipped)、播放地址(剥离 query、播不了 / 试听 / 空串 / 响应 code 301 / 地址太长)、JSON 形态描述(不含值)。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -568,6 +571,289 @@ static void test_poll_verify(void)
     CHECK(true, "输出指针为空: 不崩");
 }
 
+/* ==================== M3: 歌单 / 歌曲详情 / 播放地址 ====================
+ * 样例按社区已知的网易云返回结构构造(名字、id、地址全是编的); 真实形态以板上探测为准 */
+static void test_m3_playlist(void)
+{
+    ncm_playlist_t pl;
+
+    /* 用户歌单列表: specialType == 5 的那个是"喜欢的音乐"(实测它通常排第一个) */
+    char json[1200];
+    snprintf(json, sizeof(json), "%s",
+        "{\"code\":200,\"more\":false,\"playlist\":["
+        "{\"id\":700000001,\"name\":\"自建歌单\",\"trackCount\":12,\"specialType\":0,\"creator\":{\"userId\":273000001}},"
+        "{\"id\":273000001,\"name\":\"某人喜欢的音乐\",\"trackCount\":328,\"specialType\":5,\"creator\":{\"userId\":273000001,\"nickname\":\"某人\"}},"
+        "{\"id\":700000002,\"name\":\"也叫喜欢的音乐\",\"trackCount\":3,\"specialType\":0}]}");
+    CHECK(ncm_resp_liked_playlist(json, &pl) == NCM_RESP_OK, "歌单列表: 解析成功");
+    CHECK(pl.id == 273000001ULL, "歌单列表: 取 specialType 5 的那个");
+    CHECK_STR(pl.name, "某人喜欢的音乐", "歌单列表: 歌单名");
+    CHECK(pl.track_count == 328 && pl.special_type == 5, "歌单列表: 歌曲数、类型");
+
+    /* 没有 specialType 字段: 退到"名字以'喜欢的音乐'结尾的第一个" */
+    snprintf(json, sizeof(json), "%s",
+        "{\"code\":200,\"playlist\":[{\"id\":1,\"name\":\"甲\"},{\"id\":2,\"name\":\"乙喜欢的音乐\"},"
+        "{\"id\":3,\"name\":\"丙喜欢的音乐\"}]}");
+    CHECK(ncm_resp_liked_playlist(json, &pl) == NCM_RESP_OK && pl.id == 2 && pl.special_type == -1,
+          "没有 specialType: 取名字像的那个");
+    /* 名字要"以'喜欢的音乐'结尾": 只是含着这几个字的不算 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"code\":200,\"playlist\":[{\"id\":1,\"name\":\"喜欢的音乐合集\"},{\"id\":2,\"name\":\"丁喜欢的音乐\"}]}");
+    CHECK(ncm_resp_liked_playlist(json, &pl) == NCM_RESP_OK && pl.id == 2, "名字要结尾对得上: 含着不算");
+    /* 都不像: 取第一个 */
+    snprintf(json, sizeof(json), "%s", "{\"code\":200,\"playlist\":[{\"id\":9,\"name\":\"随便\"}]}");
+    CHECK(ncm_resp_liked_playlist(json, &pl) == NCM_RESP_OK && pl.id == 9, "都不像: 取第一个");
+    /* 坏情形 */
+    CHECK(ncm_resp_liked_playlist("{\"code\":200,\"playlist\":[]}", &pl) == NCM_RESP_BAD_SHAPE, "空列表");
+    CHECK(ncm_resp_liked_playlist("{\"code\":301,\"playlist\":[{\"id\":9}]}", &pl) == NCM_RESP_BAD_SHAPE,
+          "code 301(未登录)");
+    CHECK(ncm_resp_liked_playlist("nope", &pl) == NCM_RESP_BAD_JSON, "坏 JSON");
+    CHECK(ncm_resp_liked_playlist(NULL, &pl) == NCM_RESP_BAD_JSON, "NULL");
+    CHECK(ncm_resp_liked_playlist("{}", NULL) == NCM_RESP_BAD_JSON, "输出指针为空");
+    /* 字符串型的 id / code 也认; 歌单名里的控制字符换成空格 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"code\":\"200\",\"playlist\":[{\"id\":\"123\",\"name\":\"a\tb\",\"specialType\":5,\"trackCount\":\"7\"}]}");
+    CHECK(ncm_resp_liked_playlist(json, &pl) == NCM_RESP_OK && pl.id == 123 && pl.track_count == 7 &&
+          strcmp(pl.name, "a b") == 0, "字符串型的 id / code / trackCount");
+
+    /* 歌单详情 → 全部歌曲 id */
+    snprintf(json, sizeof(json), "%s",
+        "{\"playlist\":{\"id\":273000001,\"name\":\"某人喜欢的音乐\",\"trackCount\":5,"
+        "\"trackIds\":[{\"id\":11,\"v\":3},{\"id\":12},{\"id\":13},{\"id\":\"14\"},{\"nope\":1}],"
+        "\"tracks\":[{\"id\":11}]},\"code\":200}");
+    uint64_t ids[8];
+    size_t count = 99;
+    uint32_t total = 0;
+    CHECK(ncm_resp_playlist_track_ids(json, ids, 8, &count, &total) == NCM_RESP_OK, "歌单详情: 解析成功");
+    CHECK(count == 4 && ids[0] == 11 && ids[1] == 12 && ids[2] == 13 && ids[3] == 14, "歌单详情: 全部 id(没有 id 的条目跳过)");
+    CHECK(total == 5, "歌单详情: trackCount");
+    /* 放不下: 只写 max 个, 不越界(堆上精确大小); count = max */
+    uint64_t *small = malloc(2 * sizeof(uint64_t));
+    CHECK(small != NULL, "内存");
+    if (small != NULL) {
+        CHECK(ncm_resp_playlist_track_ids(json, small, 2, &count, &total) == NCM_RESP_OK && count == 2 &&
+              small[0] == 11 && small[1] == 12 && total == 5, "放不下: 只写 max 个, total 照实");
+        free(small);
+    }
+    /* 没有 trackCount: total = 写入的个数 */
+    snprintf(json, sizeof(json), "%s", "{\"playlist\":{\"trackIds\":[{\"id\":1},{\"id\":2}]},\"code\":200}");
+    CHECK(ncm_resp_playlist_track_ids(json, ids, 8, &count, &total) == NCM_RESP_OK && total == 2,
+          "没有 trackCount: total = 个数");
+    CHECK(ncm_resp_playlist_track_ids(json, ids, 8, &count, NULL) == NCM_RESP_OK, "total 可空");
+    CHECK(ncm_resp_playlist_track_ids("{\"code\":200,\"playlist\":{}}", ids, 8, &count, &total) == NCM_RESP_BAD_SHAPE,
+          "没有 trackIds");
+    /* 响应的 code 不是 200(登录态失效): 即使带着 trackIds 也不采信 */
+    CHECK(ncm_resp_playlist_track_ids("{\"code\":301,\"playlist\":{\"trackIds\":[{\"id\":1}]}}", ids, 8, &count,
+                                      &total) == NCM_RESP_BAD_SHAPE && count == 0, "歌单详情: code 301 不采信");
+    CHECK(ncm_resp_playlist_track_ids("nope", ids, 8, &count, &total) == NCM_RESP_BAD_JSON, "坏 JSON");
+    CHECK(ncm_resp_playlist_track_ids(NULL, ids, 8, &count, &total) == NCM_RESP_BAD_JSON, "NULL");
+}
+
+static void test_m3_songs(void)
+{
+    ncm_song_info_t s[4];
+    size_t count = 0, skipped = 0;
+    char json[2400];
+
+    /* songs[] + privileges[] 同序 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"privileges\":["
+        "{\"id\":101,\"fee\":0,\"st\":0,\"pl\":320000,\"maxbr\":999000,\"maxbrLevel\":\"exhigh\"},"
+        "{\"id\":102,\"fee\":1,\"st\":0,\"pl\":320000,\"maxbr\":999000},"
+        "{\"id\":103,\"fee\":0,\"st\":-200,\"pl\":0},"
+        "{\"id\":104,\"fee\":4,\"st\":0,\"pl\":0}],"
+        "\"code\":200,\"songs\":["
+        "{\"id\":101,\"name\":\"第一首\",\"ar\":[{\"id\":1,\"name\":\"甲\"}],\"al\":{\"id\":9,\"name\":\"专辑\"},\"dt\":269000,\"fee\":0},"
+        "{\"id\":102,\"name\":\"第二首\",\"ar\":[{\"id\":2,\"name\":\"乙\"},{\"id\":3,\"name\":\"丙\"}],\"dt\":\"180000\",\"fee\":1},"
+        "{\"id\":103,\"name\":\"下架的歌\",\"ar\":[],\"dt\":100000,\"fee\":0},"
+        "{\"id\":\"104\",\"name\":\"要买的\",\"artists\":[{\"name\":\"丁\"}],\"fee\":4}]}");
+    CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK, "歌曲详情: 解析成功");
+    CHECK(count == 4 && skipped == 0, "歌曲详情: 4 首");
+    CHECK(s[0].id == 101 && strcmp(s[0].name, "第一首") == 0 && strcmp(s[0].artist, "甲") == 0 &&
+          s[0].duration_ms == 269000 && s[0].fee == 0 && s[0].priv_known && s[0].playable,
+          "第一首: 名字、第一位歌手、时长、免费、可播");
+    CHECK(s[1].artist[0] != 0 && strcmp(s[1].artist, "乙") == 0 && s[1].duration_ms == 180000 && s[1].fee == 1 &&
+          s[1].playable, "第二首: 只取第一位歌手, VIP 歌但对这个账号可播");
+    CHECK(s[2].priv_known && !s[2].playable && s[2].artist[0] == 0, "第三首: st<0 且 pl=0 → 不可播; 没有歌手");
+    CHECK(s[3].id == 104 && !s[3].playable && strcmp(s[3].artist, "丁") == 0 && s[3].duration_ms == 0,
+          "第四首: 字符串 id、老形态的 artists、没有 dt");
+
+    /* privileges 与 songs 不同序: 按 id 对应 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"songs\":[{\"id\":201,\"name\":\"a\"},{\"id\":202,\"name\":\"b\"}],"
+        "\"privileges\":[{\"id\":202,\"st\":0,\"pl\":1},{\"id\":201,\"st\":-200,\"pl\":320000}],\"code\":200}");
+    CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK && count == 2 &&
+          s[0].priv_known && !s[0].playable && s[1].playable, "privileges 乱序: 按 id 对应");
+    /* st 不为 0(没权限)时, 即使 pl > 0 也算不可播 —— 可播性要 st 和 pl 两个条件都满足 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"songs\":[{\"id\":203,\"name\":\"x\"}],\"privileges\":[{\"id\":203,\"st\":1,\"pl\":320000}],\"code\":200}");
+    CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK && count == 1 &&
+          s[0].priv_known && !s[0].playable, "st 不为 0、pl 大于 0: 不可播");
+    snprintf(json, sizeof(json), "%s",
+        "{\"songs\":[{\"id\":204,\"name\":\"x\"}],\"privileges\":[{\"id\":204,\"st\":0,\"pl\":0}],\"code\":200}");
+    CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK && count == 1 &&
+          s[0].priv_known && !s[0].playable, "st 为 0、pl 为 0: 不可播");
+    /* 没有 privileges: 可播性未知(priv_known 假), 其余照常 */
+    snprintf(json, sizeof(json), "%s", "{\"songs\":[{\"id\":301,\"name\":\"c\"}],\"code\":200}");
+    CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK && count == 1 &&
+          !s[0].priv_known && !s[0].playable && s[0].fee == -1 && s[0].name[0] == 'c',
+          "没有 privileges: 可播性未知");
+    /* 放不下 / 没有 id 的条目: 数进 skipped, 不输出 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"songs\":[{\"id\":1,\"name\":\"a\"},{\"name\":\"没有id\"},{\"id\":2},{\"id\":3}],\"code\":200}");
+    CHECK(ncm_resp_songs_detail(json, s, 2, &count, &skipped) == NCM_RESP_OK && count == 2 && skipped == 2,
+          "放不下的和没有 id 的: 计入 skipped");
+    /* 歌名 / 歌手超长: 按字符边界截断 */
+    {
+        char nm[400], ar[400];
+        for (size_t i = 0; i < 120; i++) { nm[3 * i] = '\xE6'; nm[3 * i + 1] = '\xB5'; nm[3 * i + 2] = '\x8B'; }
+        nm[360] = 0;
+        for (size_t i = 0; i < 120; i++) ar[i] = 'z';
+        ar[120] = 0;
+        snprintf(json, sizeof(json), "{\"songs\":[{\"id\":1,\"name\":\"%s\",\"ar\":[{\"name\":\"%s\"}],\"dt\":1}],\"code\":200}",
+                 nm, ar);
+        CHECK(ncm_resp_songs_detail(json, s, 4, &count, &skipped) == NCM_RESP_OK &&
+              strlen(s[0].name) == sizeof(s[0].name) - 1 - 2 && strlen(s[0].name) % 3 == 0 &&
+              strlen(s[0].artist) == sizeof(s[0].artist) - 1,
+              "超长歌名(96 字节放不下 32 个汉字 → 31 个 = 93 字节)、超长歌手(截到 95)");
+    }
+    /* 坏情形 */
+    CHECK(ncm_resp_songs_detail("{\"code\":200}", s, 4, &count, &skipped) == NCM_RESP_BAD_SHAPE, "没有 songs");
+    CHECK(ncm_resp_songs_detail("{\"code\":301,\"songs\":[]}", s, 4, &count, &skipped) == NCM_RESP_BAD_SHAPE, "301");
+    CHECK(ncm_resp_songs_detail("nope", s, 4, &count, &skipped) == NCM_RESP_BAD_JSON, "坏 JSON");
+    CHECK(ncm_resp_songs_detail(NULL, s, 4, &count, &skipped) == NCM_RESP_BAD_JSON, "NULL");
+    CHECK(ncm_resp_songs_detail("{}", NULL, 4, &count, &skipped) == NCM_RESP_BAD_JSON, "输出指针为空");
+    CHECK(ncm_resp_songs_detail("{}", s, 4, NULL, &skipped) == NCM_RESP_BAD_JSON, "count 指针为空");
+    CHECK(ncm_resp_songs_detail("{}", s, 4, &count, NULL) == NCM_RESP_BAD_SHAPE, "skipped 可空");
+}
+
+static void test_m3_song_url(void)
+{
+    ncm_song_url_t u;
+    char json[1400];
+
+    /* 正常: 地址带 query(防盗链参数), 要剥掉; 试听标记为空 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"data\":[{\"id\":101,\"url\":\"http://m701.music.126.net/2026/abc/0606/file.mp3?vuutv=FAKE&authSecret=FAKE\","
+        "\"br\":320000,\"size\":10781622,\"md5\":\"x\",\"code\":200,\"expi\":1200,\"type\":\"mp3\",\"fee\":0,"
+        "\"freeTrialInfo\":null,\"level\":\"exhigh\",\"encodeType\":\"mp3\"}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK, "播放地址: 解析成功");
+    CHECK(u.ok && u.code == 200, "播放地址: ok");
+    CHECK_STR(u.url, "http://m701.music.126.net/2026/abc/0606/file.mp3", "播放地址: 剥掉 query");
+    CHECK(u.br == 320000 && u.size == 10781622ULL && !u.trial && strcmp(u.level, "exhigh") == 0 &&
+          strcmp(u.type, "mp3") == 0 && u.expi_s == 1200,
+          "播放地址: 码率、大小、不是试听、音质等级、格式、有效期");
+    /* 播不了: 地址为空, code 404 —— 这是有效结论(不是解析失败) */
+    snprintf(json, sizeof(json), "%s",
+        "{\"data\":[{\"id\":102,\"url\":null,\"br\":0,\"size\":0,\"code\":404,\"freeTrialInfo\":null}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && !u.ok && u.code == 404 && u.url[0] == 0,
+          "播不了: ok 假, code 404");
+    /* 试听片段: freeTrialInfo 是个对象 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"data\":[{\"id\":103,\"url\":\"http://x/y.mp3\",\"code\":200,\"br\":128000,"
+        "\"freeTrialInfo\":{\"start\":0,\"end\":30}}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && u.ok && u.trial, "试听片段: trial 真");
+    CHECK(u.type[0] == 0 && u.expi_s == 0, "播放地址: 没有 type / expi 字段时是空串 / 0");
+    /* 这首歌的 code 不是 200(没权限 / 下架), 却带着地址: 不算能播 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"data\":[{\"id\":105,\"url\":\"http://x/y.mp3\",\"code\":500}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && !u.ok && u.code == 500, "每首歌的 code 是 500: ok 假");
+    /* code 200 但地址是空串: 播不了 */
+    snprintf(json, sizeof(json), "%s", "{\"data\":[{\"id\":104,\"url\":\"\",\"code\":200}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && !u.ok, "空串地址: ok 假");
+    /* 响应体的 code 不是 200(登录态失效时见过 301): 形态不对, 但 code 记下来 */
+    snprintf(json, sizeof(json), "%s", "{\"code\":301,\"data\":null}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_BAD_SHAPE && !u.ok && u.code == 301, "响应 code 301");
+    snprintf(json, sizeof(json), "%s", "{\"code\":200,\"data\":[]}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_BAD_SHAPE && !u.ok, "data 为空");
+    /* 响应的 code 不是 200, 但 data 里带着"能播"的那一条: 整个响应不采信 */
+    snprintf(json, sizeof(json), "%s",
+        "{\"code\":301,\"data\":[{\"url\":\"http://x/y.mp3\",\"code\":200}]}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_BAD_SHAPE && !u.ok && u.code == 301,
+          "响应 code 301 但带着地址: 不采信");
+    /* 地址比缓冲还长: 不给(截断的地址是坏的) */
+    {
+        char longurl[700];
+        longurl[0] = 0;
+        for (size_t i = 0; i < 600; i++) longurl[i] = 'a';
+        longurl[600] = 0;
+        snprintf(json, sizeof(json), "{\"data\":[{\"url\":\"http://h/%s.mp3\",\"code\":200}],\"code\":200}", longurl);
+        CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && !u.ok && u.url[0] == 0, "地址太长: 不给, 不截断");
+    }
+    CHECK(ncm_resp_song_url("nope", &u) == NCM_RESP_BAD_JSON, "坏 JSON");
+    CHECK(ncm_resp_song_url(NULL, &u) == NCM_RESP_BAD_JSON, "NULL");
+    CHECK(ncm_resp_song_url("{}", NULL) == NCM_RESP_BAD_JSON, "输出指针为空");
+    /* 字符串型的 code / br */
+    snprintf(json, sizeof(json), "%s",
+        "{\"data\":[{\"url\":\"http://h/a.mp3\",\"code\":\"200\",\"br\":\"128000\",\"size\":\"1234\"}],\"code\":200}");
+    CHECK(ncm_resp_song_url(json, &u) == NCM_RESP_OK && u.ok && u.code == 200 && u.br == 128000 && u.size == 1234,
+          "字符串型的 code / br / size");
+}
+
+static void test_m3_like_ids(void)
+{
+    uint64_t ids[6];
+    size_t n = 0;
+    /* 正常(值是编的) */
+    CHECK(ncm_resp_like_ids("{\"ids\":[11,22,33,44,55],\"checkPoint\":1610000000000,\"code\":200}", ids, 6, &n) == NCM_RESP_OK,
+          "喜欢列表: 解析成功");
+    CHECK(n == 5 && ids[0] == 11 && ids[4] == 55, "喜欢列表: 5 个 id");
+    /* 放不下: 只写入前 max 个, 多的不计 */
+    CHECK(ncm_resp_like_ids("{\"ids\":[1,2,3,4,5,6,7],\"code\":200}", ids, 6, &n) == NCM_RESP_OK && n == 6,
+          "喜欢列表: 超过上限只留前 6 个");
+    /* 空列表是有效结论 */
+    CHECK(ncm_resp_like_ids("{\"ids\":[],\"code\":200}", ids, 6, &n) == NCM_RESP_OK && n == 0, "喜欢列表: 空");
+    /* 字符串型的 id、坏元素跳过 */
+    CHECK(ncm_resp_like_ids("{\"ids\":[\"7\",\"x\",8,null],\"code\":200}", ids, 6, &n) == NCM_RESP_OK &&
+          n == 2 && ids[0] == 7 && ids[1] == 8, "喜欢列表: 字符串型的 id, 坏元素跳过");
+    /* 没登录(301)、形态不对 */
+    CHECK(ncm_resp_like_ids("{\"code\":301}", ids, 6, &n) == NCM_RESP_BAD_SHAPE && n == 0, "喜欢列表: code 301");
+    CHECK(ncm_resp_like_ids("{\"code\":301,\"ids\":[1,2]}", ids, 6, &n) == NCM_RESP_BAD_SHAPE && n == 0,
+          "喜欢列表: code 301 即使带着 ids 也不采信");
+    CHECK(ncm_resp_like_ids("{\"code\":200,\"ids\":null}", ids, 6, &n) == NCM_RESP_BAD_SHAPE, "喜欢列表: ids 为空");
+    CHECK(ncm_resp_like_ids("nope", ids, 6, &n) == NCM_RESP_BAD_JSON, "喜欢列表: 坏 JSON");
+    CHECK(ncm_resp_like_ids(NULL, ids, 6, &n) == NCM_RESP_BAD_JSON, "喜欢列表: NULL");
+    CHECK(ncm_resp_like_ids("{}", NULL, 6, &n) == NCM_RESP_BAD_JSON, "喜欢列表: 输出指针为空");
+}
+
+static void test_m3_shape(void)
+{
+    char out[256];
+    const char *j = "{\"a\":1,\"b\":\"SECRETWORD\",\"c\":[10,20],\"d\":{\"e\":true,\"f\":null},\"g\":[{\"h\":5}]}";
+    size_t n = ncm_resp_shape(j, 0, out, sizeof(out));
+    CHECK(n == strlen(out) && n < sizeof(out), "形态: 返回写入长度");
+    CHECK_STR(out, "{a:n,b:s10,c:[2 x n],d:{},g:[1 x {}]}", "形态(不展开: 只看第一层的类型, 数组带第一个元素的类型)");
+    ncm_resp_shape(j, 1, out, sizeof(out));
+    CHECK_STR(out, "{a:n,b:s10,c:[2 x n],d:{e:b,f:null},g:[1 x {}]}", "形态(展开 1 层): 对象的字段名; 数组只带第一个元素的类型");
+    ncm_resp_shape(j, 3, out, sizeof(out));
+    CHECK_STR(out, "{a:n,b:s10,c:[2 x n],d:{e:b,f:null},g:[1 x {h:n}]}", "形态(展开 3 层): 再往下的数组只看第一个元素");
+    CHECK(strstr(out, "SECRETWORD") == NULL, "形态: 不出现字符串的值");
+    ncm_resp_shape("[1,\"x\",null]", 2, out, sizeof(out));
+    CHECK_STR(out, "[3 x n]", "形态: 顶层是数组");
+    /* 展开更深: 对象的字段名和空数组也看得见 */
+    ncm_resp_shape(j, 2, out, sizeof(out));
+    CHECK_STR(out, "{a:n,b:s10,c:[2 x n],d:{e:b,f:null},g:[1 x {h:n}]}", "形态(展开 2 层)");
+    ncm_resp_shape("{\"z\":[]}", 2, out, sizeof(out));
+    CHECK_STR(out, "{z:[0]}", "形态: 空数组");
+    /* 字段很多: 只列前 24 个 */
+    char big[1200], keys[900] = "";
+    for (int i = 0; i < 30; i++) {
+        char one[32];
+        snprintf(one, sizeof(one), "%s\"k%d\":%d", i ? "," : "", i, i);
+        strcat(keys, one);
+    }
+    snprintf(big, sizeof(big), "{%s}", keys);
+    ncm_resp_shape(big, 0, out, sizeof(out));
+    CHECK(strstr(out, "k23:n,…") != NULL && strstr(out, "k24") == NULL, "形态: 字段多于 24 个只列 24 个");
+    /* 放不下: 截断但不越界, 结尾有 0 */
+    char tiny[16];
+    n = ncm_resp_shape(j, 4, tiny, sizeof(tiny));
+    CHECK(n < sizeof(tiny) && strlen(tiny) == n, "形态: 容量很小也不越界");
+    ncm_resp_shape("nope", 2, out, sizeof(out));
+    CHECK_STR(out, "<not json>", "形态: 不是 JSON");
+    CHECK(ncm_resp_shape(NULL, 2, out, sizeof(out)) > 0, "形态: NULL 不崩");
+    CHECK(ncm_resp_shape(j, 2, NULL, 16) == 0 && ncm_resp_shape(j, 2, out, 0) == 0, "形态: 输出为空 / 容量 0");
+}
+
 /* ==================== 账号信息 ==================== */
 static void test_account(void)
 {
@@ -665,6 +951,11 @@ int main(void)
     printf("  扫码成功的 cookie\n"); test_poll_cookie(); n++;
     printf("  风控返回码与说明\n");   test_poll_verify();  n++;
     printf("  账号信息\n");        test_account();       n++;
+    printf("  M3 歌单\n");         test_m3_playlist();   n++;
+    printf("  M3 歌曲详情\n");     test_m3_songs();      n++;
+    printf("  M3 播放地址\n");     test_m3_song_url();   n++;
+    printf("  M3 JSON 形态\n");    test_m3_shape();      n++;
+    printf("  M3 喜欢列表\n");      test_m3_like_ids();   n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

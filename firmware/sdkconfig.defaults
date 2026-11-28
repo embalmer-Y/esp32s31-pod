@@ -37,3 +37,4 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=10240
 CONFIG_LV_USE_CLIB_MALLOC=y
 CONFIG_LV_FONT_FMT_TXT_LARGE=y      # 自带字库位图 2.1MB, 超 1MB 的 20bit 索引
 CONFIG_LV_FONT_MONTSERRAT_14=y      # LVGL 默认字体(只作兜底; 界面用 ui_font_cjk18)
+CONFIG_LV_USE_SNAPSHOT=y            # 截屏(CLI `shot`: 把当前画面经 USB 传回电脑, 没有屏幕也能核对排版)

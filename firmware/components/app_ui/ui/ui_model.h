@@ -9,8 +9,8 @@
  *     (设备侧 lvgl_port_lock), 页面只在 LVGL 任务里读。
  *   - ui_ctl_* 是页面 → 设备的控制请求, 由设备后端实现。
  *
- * 字段按 DESIGN.md §3.2 的页面梳理: 页面与配网窗口(M1)、联网信息(M1)、登录态(M2);
- * 播放状态(M3)到时在结构体末尾追加。
+ * 字段按 DESIGN.md §3.2 的页面梳理: 页面与配网窗口(M1)、联网信息(M1)、登录态(M2)、
+ * 歌单与播放(M3)。
  */
 #pragma once
 
@@ -40,7 +40,43 @@ typedef enum {
     UI_PAGE_PROV,               /* 配网页(DESIGN.md §3.2 ①) */
     UI_PAGE_NET,                /* 联网中 / 没网时的状态页(有网之后进登录页) */
     UI_PAGE_LOGIN,              /* 登录页(DESIGN.md §3.2 ②): 二维码 / 状态 / 登录成功 */
+    UI_PAGE_HOME,               /* 主页(DESIGN.md §3.2 ③): "我喜欢的音乐"列表 + 迷你播放条(M3) */
 } ui_page_t;
+
+/* 歌单载入状态(DESIGN.md §5.3) —— 数值与事件总线上的 cube_lib_state_t 一致 */
+typedef enum {
+    UI_LIB_NONE = 0,            /* 没有歌单(没登录) */
+    UI_LIB_LOADING,             /* 正在载入(lib_count 是已到的首数, 这些歌已经可以显示 / 播放) */
+    UI_LIB_READY,               /* 载入完成 */
+    UI_LIB_EMPTY,               /* 一首歌都没有 */
+    UI_LIB_ERROR,               /* 载入失败(稍后自动重试) */
+} ui_lib_state_t;
+
+/* 播放器状态(DESIGN.md §5.4) —— 数值与事件总线上的 cube_player_state_t 一致 */
+typedef enum {
+    UI_PLAYER_IDLE = 0,         /* 没在播 */
+    UI_PLAYER_LOADING,          /* 正在取地址 / 连接 / 攒缓冲 */
+    UI_PLAYER_PLAYING,
+    UI_PLAYER_PAUSED,
+} ui_player_state_t;
+
+/* 给用户的提示(DESIGN.md §3.3 的 toast) —— 数值与事件总线上的 cube_player_toast_t 一致 */
+typedef enum {
+    UI_TOAST_NONE = 0,
+    UI_TOAST_SKIP,              /* 该歌曲暂时无法播放, 已跳过 */
+    UI_TOAST_NET,               /* 网络出错 */
+    UI_TOAST_ALL_SKIP,          /* 连着太多首都播不了, 停下来了 */
+    UI_TOAST_TRIAL,             /* 这首歌只能试听片段 */
+} ui_toast_t;
+
+/* 歌单里的一首: 页面按序号向设备后端要(ui_ctl_lib_row), 歌单可能上千首, 不整体放进模型 */
+typedef struct {
+    bool     valid;             /* 这个序号上有歌 */
+    bool     unplayable;        /* 播不了(没版权 / 账号没权限 / 试过取不到地址): 整行置灰 */
+    char     name[96];          /* 歌名(UTF-8) */
+    char     artist[96];        /* 第一位歌手 */
+    uint32_t duration_ms;       /* 时长; 0 = 不知道 */
+} ui_lib_row_t;
 
 /* 配网窗口状态 —— 数值与事件总线上的 cube_prov_state_t 一致 */
 typedef enum {
@@ -103,6 +139,16 @@ typedef struct {
      * 非 NULL —— 设备后端负责按状态置空, 页面据此显示或隐藏 */
     const uint8_t *login_qr;
     uint8_t login_qr_size;
+
+    /* ---- M3: 歌单 / 播放 ---- */
+    ui_lib_state_t lib_state;
+    uint32_t lib_count;         /* 已经可以显示 / 播放的首数(载入中逐批增加) */
+    uint32_t lib_total;         /* 歌单里的歌曲数 */
+    char lib_name[96];          /* 歌单名 */
+    ui_player_state_t player_state;
+    int32_t player_index;       /* 当前这首的序号; -1 = 没在播 */
+    ui_toast_t toast;           /* 待显示的提示(NONE = 没有或已过期) */
+    uint32_t toast_seq;         /* 每来一条新提示 +1(同一种提示连着来两次也要重新计时) */
 } ui_model_t;
 
 /* 只读快照 */
@@ -112,6 +158,13 @@ const ui_model_t *ui_model(void);
 void ui_ctl_set_volume(int percent);
 void ui_ctl_set_brightness(int percent);
 void ui_ctl_login_refresh(void);       /* 用户点了"刷新二维码" */
+
+/* ---- M3: 歌单 / 播放 ---- */
+/* 按序号取一首歌(在 LVGL 任务里被调)。返回 false = 这个序号上暂时没有歌 */
+bool ui_ctl_lib_row(int index, ui_lib_row_t *out);
+void ui_ctl_play(int index);           /* 从第 index 首开始播("播放全部" = 0; 点某一行的序号) */
+void ui_ctl_toggle(void);              /* 播放中 → 暂停; 暂停中 → 续播 */
+void ui_ctl_next(void);                /* 下一首 */
 
 #ifdef __cplusplus
 }

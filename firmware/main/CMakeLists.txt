@@ -7,8 +7,8 @@ idf_component_register(
     PRIV_REQUIRES
         cubecore boardcfg qrcodegen
         drv_display drv_audio drv_touch drv_board
-        app_audio app_net app_prov_web app_ncm app_session app_ui app_board app_storage credstore
+        app_audio app_net app_prov_web app_ncm app_player app_session app_ui app_board app_storage credstore
         espressif__esp_lvgl_port
-        nvs_flash esp_wifi esp_event esp_netif esp_timer esp_driver_usb_serial_jtag
-        esp_driver_gpio esp_http_client
+        nvs_flash esp_wifi esp_event esp_netif lwip esp_timer esp_driver_usb_serial_jtag
+        esp_driver_gpio esp_http_client esp-tls
 )

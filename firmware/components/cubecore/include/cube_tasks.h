@@ -74,8 +74,10 @@
 #define CUBE_TASK_SESSION_CORE   1
 
 /* ---- 播放器 / 网易云服务(M3 起用; 先登记, 届时按实测调) ---- */
+/* 播放器 32KB(初值 16KB, 2026-11-28 上板后更正): minimp3 每解一帧都在调用任务的栈上放一个约 16KB 的
+ * 工作区(mp3dec_scratch_t), 16KB 时第一次播放就只剩 540 字节。栈在 PSRAM, 不占内部 RAM */
 #define CUBE_TASK_PLAYER_NAME   "player"
-#define CUBE_TASK_PLAYER_STACK  16384
+#define CUBE_TASK_PLAYER_STACK  32768
 #define CUBE_TASK_PLAYER_PRIO   12
 #define CUBE_TASK_PLAYER_CORE   1
 

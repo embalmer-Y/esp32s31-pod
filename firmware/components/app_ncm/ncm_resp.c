@@ -5,6 +5,7 @@
  */
 #include "ncm_resp.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -361,4 +362,385 @@ int ncm_resp_account(const char *json, ncm_account_resp_t *out)
     }
     cJSON_Delete(root);
     return 0;
+}
+
+/* ==================== 小工具: 取整数 ==================== */
+
+/* 无符号 64 位: 数字, 或全是数字的字符串(社区实现里两种都见过) */
+static bool json_u64(const cJSON *c, uint64_t *out)
+{
+    if (cJSON_IsNumber(c)) {
+        if (c->valuedouble < 0) return false;
+        *out = (uint64_t)c->valuedouble;
+        return true;
+    }
+    if (cJSON_IsString(c) && c->valuestring != NULL && c->valuestring[0] >= '0' && c->valuestring[0] <= '9') {
+        char *end = NULL;
+        unsigned long long v = strtoull(c->valuestring, &end, 10);
+        if (end == NULL || *end != 0) return false;
+        *out = (uint64_t)v;
+        return true;
+    }
+    return false;
+}
+
+/* 有符号 32 位: 数字或数字串 */
+static bool json_i32(const cJSON *c, int32_t *out)
+{
+    if (cJSON_IsNumber(c)) {
+        double d = c->valuedouble;
+        if (!(d >= INT32_MIN && d <= INT32_MAX)) return false;
+        *out = (int32_t)d;
+        return true;
+    }
+    if (cJSON_IsString(c) && c->valuestring != NULL) {
+        char *end = NULL;
+        long v = strtol(c->valuestring, &end, 10);
+        if (end == c->valuestring || *end != 0 || v < INT32_MIN || v > INT32_MAX) return false;
+        *out = (int32_t)v;
+        return true;
+    }
+    return false;
+}
+
+/* ==================== 歌单 ==================== */
+
+static bool ends_with(const char *s, const char *tail)
+{
+    size_t ls = strlen(s), lt = strlen(tail);
+    return ls >= lt && memcmp(s + ls - lt, tail, lt) == 0;
+}
+
+int ncm_resp_liked_playlist(const char *json, ncm_playlist_t *out)
+{
+    if (out == NULL) return NCM_RESP_BAD_JSON;
+    memset(out, 0, sizeof(*out));
+    out->special_type = -1;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "playlist");
+    if (get_code(root, &code) && code == 200 && cJSON_IsArray(list)) {
+        const cJSON *pick = NULL;
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, list) {                    /* ① specialType == 5 */
+            int32_t st = -1;
+            if (json_i32(cJSON_GetObjectItemCaseSensitive(it, "specialType"), &st) && st == 5) {
+                pick = it;
+                break;
+            }
+        }
+        if (pick == NULL) {                              /* ② 名字以"喜欢的音乐"结尾 */
+            cJSON_ArrayForEach(it, list) {
+                const cJSON *nm = cJSON_GetObjectItemCaseSensitive(it, "name");
+                if (cJSON_IsString(nm) && nm->valuestring != NULL && ends_with(nm->valuestring, "喜欢的音乐")) {
+                    pick = it;
+                    break;
+                }
+            }
+        }
+        if (pick == NULL && cJSON_GetArraySize(list) > 0) pick = cJSON_GetArrayItem(list, 0);   /* ③ 第一个 */
+
+        uint64_t id = 0;
+        if (pick != NULL && json_u64(cJSON_GetObjectItemCaseSensitive(pick, "id"), &id)) {
+            int32_t v = 0;
+            out->id = id;
+            if (json_i32(cJSON_GetObjectItemCaseSensitive(pick, "trackCount"), &v) && v >= 0) {
+                out->track_count = (uint32_t)v;
+            }
+            v = 0;
+            if (json_i32(cJSON_GetObjectItemCaseSensitive(pick, "specialType"), &v)) {
+                out->special_type = v;             /* 没有这个字段就保持 -1 */
+            }
+            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(pick, "name");
+            if (cJSON_IsString(nm) && nm->valuestring != NULL) {
+                copy_line(out->name, sizeof(out->name), nm->valuestring);
+            }
+            rc = NCM_RESP_OK;
+        }
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+int ncm_resp_like_ids(const char *json, uint64_t *ids, size_t max, size_t *count)
+{
+    if (ids == NULL || count == NULL) return NCM_RESP_BAD_JSON;
+    *count = 0;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "ids");
+    if (get_code(root, &code) && code == 200 && cJSON_IsArray(arr)) {
+        size_t n = 0;
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            uint64_t id = 0;
+            if (!json_u64(it, &id)) continue;
+            if (n < max) ids[n] = id;
+            n++;
+        }
+        *count = (n < max) ? n : max;
+        rc = NCM_RESP_OK;
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+int ncm_resp_playlist_track_ids(const char *json, uint64_t *ids, size_t max, size_t *count,
+                                uint32_t *total)
+{
+    if (ids == NULL || count == NULL) return NCM_RESP_BAD_JSON;
+    *count = 0;
+    if (total != NULL) *total = 0;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    const cJSON *pl = cJSON_GetObjectItemCaseSensitive(root, "playlist");
+    const cJSON *tids = cJSON_GetObjectItemCaseSensitive(pl, "trackIds");
+    if (get_code(root, &code) && code == 200 && cJSON_IsObject(pl) && cJSON_IsArray(tids)) {
+        size_t n = 0;
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, tids) {
+            uint64_t id = 0;
+            if (!json_u64(cJSON_GetObjectItemCaseSensitive(it, "id"), &id)) continue;
+            if (n < max) ids[n] = id;
+            n++;
+        }
+        *count = (n < max) ? n : max;
+        int32_t tc = -1;
+        if (json_i32(cJSON_GetObjectItemCaseSensitive(pl, "trackCount"), &tc) && tc >= 0) {
+            if (total != NULL) *total = (uint32_t)tc;
+        } else if (total != NULL) {
+            *total = (uint32_t)n;
+        }
+        rc = NCM_RESP_OK;
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+/* 歌曲详情里的第一位歌手: ar[0].name, 没有(老形态)取 artists[0].name */
+static void take_artist(const cJSON *song, char *out, size_t cap)
+{
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(song, "ar");
+    if (!cJSON_IsArray(arr) || cJSON_GetArraySize(arr) == 0) arr = cJSON_GetObjectItemCaseSensitive(song, "artists");
+    const cJSON *first = cJSON_GetArrayItem(arr, 0);
+    const cJSON *nm = cJSON_GetObjectItemCaseSensitive(first, "name");
+    if (cJSON_IsString(nm) && nm->valuestring != NULL) copy_utf8(out, cap, nm->valuestring);
+    else out[0] = 0;
+}
+
+/* 在 privileges[] 里找同 id 的那一条(先用同下标, 不对再线性找) */
+static const cJSON *find_priv(const cJSON *privs, size_t index, const cJSON *songs, uint64_t id)
+{
+    if (!cJSON_IsArray(privs)) return NULL;
+    const cJSON *p = cJSON_GetArrayItem(privs, index);
+    uint64_t pid = 0;
+    if (p != NULL && json_u64(cJSON_GetObjectItemCaseSensitive(p, "id"), &pid) && pid == id) return p;
+    const cJSON *it = NULL;
+    cJSON_ArrayForEach(it, privs) {
+        if (json_u64(cJSON_GetObjectItemCaseSensitive(it, "id"), &pid) && pid == id) return it;
+    }
+    (void)songs;
+    return NULL;
+}
+
+int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max, size_t *count,
+                          size_t *skipped)
+{
+    if (out == NULL || count == NULL) return NCM_RESP_BAD_JSON;
+    *count = 0;
+    if (skipped != NULL) *skipped = 0;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    const cJSON *songs = cJSON_GetObjectItemCaseSensitive(root, "songs");
+    const cJSON *privs = cJSON_GetObjectItemCaseSensitive(root, "privileges");
+    if (get_code(root, &code) && code == 200 && cJSON_IsArray(songs)) {
+        size_t i = 0;
+        const cJSON *s = NULL;
+        cJSON_ArrayForEach(s, songs) {
+            uint64_t id = 0;
+            bool has_id = json_u64(cJSON_GetObjectItemCaseSensitive(s, "id"), &id);
+            if (*count >= max) {                    /* 放不下: 数出来但不输出 */
+                if (skipped != NULL) (*skipped)++;
+                i++;
+                continue;
+            }
+            if (!has_id) {
+                if (skipped != NULL) (*skipped)++;
+                i++;
+                continue;
+            }
+            ncm_song_info_t *o = &out[(*count)++];
+            memset(o, 0, sizeof(*o));
+            o->id = id;
+            o->fee = -1;
+            const cJSON *nm = cJSON_GetObjectItemCaseSensitive(s, "name");
+            if (cJSON_IsString(nm) && nm->valuestring != NULL) copy_utf8(o->name, sizeof(o->name), nm->valuestring);
+            take_artist(s, o->artist, sizeof(o->artist));
+            uint64_t dt = 0;
+            if (json_u64(cJSON_GetObjectItemCaseSensitive(s, "dt"), &dt)) o->duration_ms = (uint32_t)dt;
+            int32_t fee = 0;
+            if (json_i32(cJSON_GetObjectItemCaseSensitive(s, "fee"), &fee)) o->fee = (int8_t)fee;
+            const cJSON *pr = find_priv(privs, i, songs, id);
+            if (pr != NULL) {
+                int32_t st = 0, pl = 0;
+                (void)json_i32(cJSON_GetObjectItemCaseSensitive(pr, "st"), &st);
+                (void)json_i32(cJSON_GetObjectItemCaseSensitive(pr, "pl"), &pl);
+                o->priv_known = true;
+                o->playable = (st == 0 && pl > 0);
+            }
+            i++;
+        }
+        rc = NCM_RESP_OK;
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+int ncm_resp_song_url(const char *json, ncm_song_url_t *out)
+{
+    if (out == NULL) return NCM_RESP_BAD_JSON;
+    memset(out, 0, sizeof(*out));
+    out->code = -1;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    const cJSON *d0 = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "data"), 0);
+    if (get_code(root, &code)) {
+        if (code == 200 && d0 != NULL) {
+            int32_t c = 0;
+            (void)json_i32(cJSON_GetObjectItemCaseSensitive(d0, "code"), &c);
+            out->code = c;
+            const cJSON *url = cJSON_GetObjectItemCaseSensitive(d0, "url");
+            const cJSON *br = cJSON_GetObjectItemCaseSensitive(d0, "br");
+            const cJSON *sz = cJSON_GetObjectItemCaseSensitive(d0, "size");
+            const cJSON *lv = cJSON_GetObjectItemCaseSensitive(d0, "level");
+            int32_t b = 0;
+            uint64_t z = 0;
+            if (json_i32(br, &b) && b >= 0) out->br = b;
+            if (json_u64(sz, &z)) out->size = z;
+            int32_t ex = 0;
+            if (json_i32(cJSON_GetObjectItemCaseSensitive(d0, "expi"), &ex) && ex >= 0) out->expi_s = ex;
+            if (cJSON_IsString(lv) && lv->valuestring != NULL) copy_line(out->level, sizeof(out->level), lv->valuestring);
+            const cJSON *ty = cJSON_GetObjectItemCaseSensitive(d0, "type");
+            if (cJSON_IsString(ty) && ty->valuestring != NULL) copy_line(out->type, sizeof(out->type), ty->valuestring);
+            out->trial = !cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(d0, "freeTrialInfo")) &&
+                         cJSON_GetObjectItemCaseSensitive(d0, "freeTrialInfo") != NULL;
+            if (c == 200 && cJSON_IsString(url) && url->valuestring != NULL && url->valuestring[0] != 0) {
+                /* 剥离 query: vuutv 为网页端校验参数, 非 app 客户端携带会被 CDN 403(esp-cube 登录态实测),
+                 * 游客剥离亦无害。整条放不下就不给(截断的地址是坏的) */
+                const char *q = strchr(url->valuestring, '?');
+                size_t n = (q != NULL) ? (size_t)(q - url->valuestring) : strlen(url->valuestring);
+                if (n > 0 && n < sizeof(out->url)) {
+                    memcpy(out->url, url->valuestring, n);
+                    out->url[n] = 0;
+                    out->ok = true;
+                }
+            }
+            /* 走到这里就是有效结论: 正常、播不了(code 200 却没地址 / 每首歌的 code 是 404 等)、
+             * 或者地址长得不对劲放不下 —— 都不是"看不懂这份响应" */
+            rc = NCM_RESP_OK;
+        } else {
+            out->code = code;
+        }
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+/* ==================== JSON 形态描述(探测 / 排查用) ==================== */
+
+typedef struct {
+    char  *p;
+    size_t cap;
+    size_t len;
+} shape_w_t;
+
+static void sw_print(shape_w_t *w, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sw_print(shape_w_t *w, const char *fmt, ...)
+{
+    if (w->len + 1 >= w->cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(w->p + w->len, w->cap - w->len, fmt, ap);
+    va_end(ap);
+    if (n > 0) w->len += (size_t)n;
+    if (w->len >= w->cap) w->len = w->cap - 1;
+}
+
+/* 一个值在不展开时的记号: 对象 "{}"、数组 "[长度]"、字符串 s+长度、数字 n、真假 b、空 null */
+static void shape_tag(const cJSON *v, shape_w_t *w)
+{
+    if (cJSON_IsObject(v)) sw_print(w, "{}");
+    else if (cJSON_IsArray(v)) {
+        int n = cJSON_GetArraySize(v);
+        if (n == 0) {
+            sw_print(w, "[0]");
+        } else {
+            sw_print(w, "[%d x ", n);
+            shape_tag(cJSON_GetArrayItem(v, 0), w);
+            sw_print(w, "]");
+        }
+    }
+    else if (cJSON_IsString(v)) sw_print(w, "s%u", (unsigned)(v->valuestring ? strlen(v->valuestring) : 0));
+    else if (cJSON_IsNumber(v)) sw_print(w, "n");
+    else if (cJSON_IsBool(v)) sw_print(w, "b");
+    else sw_print(w, "null");
+}
+
+static void shape_value(const cJSON *v, int depth, shape_w_t *w)
+{
+    if (w->len + 1 >= w->cap) return;
+    if (cJSON_IsObject(v)) {
+        sw_print(w, "{");
+        int shown = 0;
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, v) {
+            if (it->string == NULL) continue;
+            if (shown >= 24) { sw_print(w, ",…"); break; }
+            sw_print(w, "%s%s:", shown ? "," : "", it->string);
+            if (depth > 0) shape_value(it, depth - 1, w); else shape_tag(it, w);
+            shown++;
+        }
+        sw_print(w, "}");
+    } else if (cJSON_IsArray(v)) {
+        int n = cJSON_GetArraySize(v);
+        sw_print(w, "[%d", n);
+        if (n > 0) {
+            sw_print(w, " x ");
+            if (depth > 0) shape_value(cJSON_GetArrayItem(v, 0), depth - 1, w);
+            else shape_tag(cJSON_GetArrayItem(v, 0), w);
+        }
+        sw_print(w, "]");
+    } else {
+        shape_tag(v, w);
+    }
+}
+
+size_t ncm_resp_shape(const char *json, int depth, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) return 0;
+    out[0] = 0;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) {
+        snprintf(out, cap, "<not json>");
+        return strlen(out);
+    }
+    shape_w_t w = { .p = out, .cap = cap, .len = 0 };
+    shape_value(root, depth > 6 ? 6 : depth, &w);
+    cJSON_Delete(root);
+    return w.len;
 }

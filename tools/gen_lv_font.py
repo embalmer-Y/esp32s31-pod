@@ -12,6 +12,12 @@ gen_lv_font.py —— 用系统 TTF/TTC 生成 LVGL9 fmt_txt 字体 C 文件(A8 
     python3 tools/gen_lv_font.py [--size 18] [--name ui_font_cjk18]
     python3 tools/gen_lv_font.py --size 24 --name ui_font_cjk24 --no-gb2312-l2   # 24px 常用字子集(DESIGN.md §3.1)
 
+字符范围(2026-11-28 起): 默认在"ASCII + 全 GB2312 汉字区 + 常用符号"之外, 再收 GB2312 的
+  第 1 区(★☆▲△→ 等符号)、第 2 区(带圈数字等)、第 4/5 区(平假名 / 片假名)、第 6 区(希腊字母)、
+  第 7 区(西里尔字母), 外加 ♪♫♥♡▶ 等符号和半角假名 —— 歌单里的歌名、歌手常有日文假名和俄文
+  (2026-11-28 板上实测: 用户歌单里有日文、俄文的歌名和歌手), 原先的字库没有这些字。
+  只要原来的范围加 --no-extra-rows。
+
 注意:
   - 输出字体要求开 LV_FONT_FMT_TXT_LARGE(18px 全量位图 >1MB, 20bit bitmap_index 装不下);
     sdkconfig.defaults 已配置。
@@ -40,7 +46,26 @@ EXTRA_SYMBOLS = (
     "播放暂停音量亮度设置网络连接配网登录二维码扫码过期刷新"
     "退出重新关于版本缓存正在加载失败重试成功等待已未"
     "退出登录我喜欢的音乐首歌手时长不可播稍后再试账号昵称"
+    "载入骨架屏点亮红心吧整循环片段试听首全部进行"
+    # 歌名 / 界面图标要用、GB2312 汉字区里没有的。只收在 Noto Sans CJK 里真有字形的
+    # (2026-11-28 用 Pillow 逐个核对过: ⏸⏭▮▯❤ 等在这个字体里是空框, 不能收)
+    "ー・♪♫♬♩♥♡▶◀‖〜°"
+    # 半角假名(日文歌名里常见: ｗ ｡ ｢ 等)
+    + "".join(chr(c) for c in range(0xFF61, 0xFFA0))
 )
+
+
+def gb2312_rows(rows):
+    """GB2312 的若干个符号 / 外文区(区位码的区号): 1 符号, 2 数码, 4 平假名, 5 片假名, 6 希腊, 7 西里尔
+    → unicode 集合"""
+    chars = set()
+    for r in rows:
+        for lo in range(0xA1, 0xFF):
+            try:
+                chars.add(bytes([0xA0 + r, lo]).decode("gb2312"))
+            except UnicodeDecodeError:
+                pass
+    return chars
 
 
 def gb2312_charset():
@@ -102,6 +127,8 @@ def main():
     ap.add_argument("--out-dir", default="firmware/components/app_ui/ui")
     ap.add_argument("--no-gb2312-l2", action="store_true",
                     help="只留一级汉字(3755), 产物减半")
+    ap.add_argument("--no-extra-rows", action="store_true",
+                    help="不收 GB2312 的符号 / 假名 / 希腊 / 西里尔区(2026-11-28 之前的范围)")
     args = ap.parse_args()
 
     px = args.size
@@ -116,6 +143,8 @@ def main():
         chars = {c for c in chars if ord(c) < 0x10000 and (
             ord(c) < 0x4E00 or _in_level1(c))}
     chars |= set(EXTRA_SYMBOLS)
+    if not args.no_extra_rows:
+        chars |= gb2312_rows((1, 2, 4, 5, 6, 7))
     chars.discard("\x7F")
     cps = sorted(ord(c) for c in chars if ord(c) < 0x10000)  # unicode_list 为 uint16
     print(f"字符数: {len(cps)}")
@@ -139,7 +168,8 @@ def main():
           f"位图 {total_bytes/1024:.0f}KB\n"
           f" * 字体出处与许可: 由 Noto Sans CJK(SIL Open Font License 1.1)渲染生成的位图字库,\n"
           f" *   声明见 docs/vendor-licenses.md(DESIGN.md §7.8)\n"
-          f" * 覆盖: ASCII + 全 GB2312 + 常用符号\n"
+          f" * 覆盖: ASCII + 全 GB2312 汉字区 + 常用符号" +
+          ("" if args.no_extra_rows else " + GB2312 符号 / 数码 / 假名 / 希腊 / 西里尔区") + "\n"
           f" * 依赖: LV_FONT_FMT_TXT_LARGE=1 (位图超 1MB)\n */\n\n")
         w('#include "lvgl.h"\n\n')
         w(f"const uint8_t {args.name}_bitmap[] = {{\n")
@@ -195,7 +225,8 @@ def main():
     with open(out_h, "w", encoding="utf-8") as f:
         f.write("/*\n * ui_font_cjk.h —— 自生成 CJK 字体(全 GB2312 + ASCII, A8)\n"
                 " * 生成: python3 tools/gen_lv_font.py\n"
-                " * 字体: Noto Sans CJK(SIL Open Font License 1.1), 声明见 docs/vendor-licenses.md\n */\n"
+                " * 只带 18px 一张(DESIGN.md §3.1: 24px 到时用同一工具生成常用字子集)。\n"
+                " * 字体: Noto Sans CJK(SIL Open Font License 1.1), 声明见 docs/vendor-licenses.md。\n */\n"
                 "#pragma once\n\n"
                 "#include \"lvgl.h\"\n\n"
                 "extern const lv_font_t ui_font_cjk18;\n")

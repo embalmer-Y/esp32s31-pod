@@ -40,11 +40,19 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
+#include "lwip/netdb.h"             /* net diag: DNS 计时 */
+#include "lwip/sockets.h"           /* net diag: TCP 连接计时 */
+#include <fcntl.h>
+#include <sys/select.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
 #include "esp_system.h"
+#include "esp_http_client.h"          /* net get: 下载测速 */
+#include "esp_crt_bundle.h"
+#include "esp_lvgl_port.h"            /* 截屏: lvgl_port_lock */
+#include "lvgl.h"                   /* 截屏: lv_snapshot_take(需要 CONFIG_LV_USE_SNAPSHOT) */
 
 #include "cube_tasks.h"
 #include "cubecore.h"            /* CUBE_KEY_BOTTOM */
@@ -63,11 +71,13 @@
 #include "app_net.h"
 #include "app_prov_web.h"
 #include "app_ncm.h"
+#include "app_player.h"
 #include "app_session.h"
 #include "flow.h"
 
 /* main/ui_port_esp.c */
 extern esp_err_t ui_port_touch_sample(drv_touch_sample_t *out);
+extern esp_err_t ui_port_touch_inject(int x0, int y0, int x1, int y1, int dur_ms);
 extern void ui_port_touch_log(bool on);
 extern bool ui_port_touch_log_enabled(void);
 extern uint32_t ui_port_touch_fail_count(void);
@@ -373,8 +383,114 @@ static void cmd_page(char *arg)
     printf("  page %s: %s\n", arg, esp_err_to_name(flow_debug_page(arg)));
 }
 
+/* 网络分段计时: DNS 解析、TCP 连接(不带 TLS), 各 3 次。排查"请求时快时慢"时先看这两段,
+ * 再对照 ncm 请求日志里的分阶段耗时(open 里含 DNS + TCP + TLS)。不带任何登录信息 */
+static void net_diag(const char *host)
+{
+    for (int i = 1; i <= 3; i++) {
+        struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+        struct addrinfo *res = NULL;
+        int64_t t0 = esp_timer_get_time();
+        int rc = getaddrinfo(host, NULL, &hints, &res);
+        int dns_ms = (int)((esp_timer_get_time() - t0) / 1000);
+        if (rc != 0 || res == NULL) {
+            printf("  net diag %d: dns \"%s\" 失败(rc %d, %d ms)\n", i, host, rc, dns_ms);
+            continue;
+        }
+        char ip[16] = "?";
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)res->ai_addr)->sin_addr, ip, sizeof(ip));
+        freeaddrinfo(res);
+
+        t0 = esp_timer_get_time();
+        const char *res_text = "socket 失败";
+        int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFL, O_NONBLOCK);
+            struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(443) };
+            inet_pton(AF_INET, ip, &sa.sin_addr);
+            int c = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+            res_text = (c == 0) ? "连上" : ((errno == EINPROGRESS) ? "等" : "connect 报错");
+            if (c != 0 && errno == EINPROGRESS) {
+                fd_set wf;
+                FD_ZERO(&wf);
+                FD_SET(fd, &wf);
+                struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+                int soerr = -1;
+                socklen_t sl = sizeof(soerr);
+                if (select(fd + 1, NULL, &wf, NULL, &tv) > 0 &&
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) {
+                    res_text = "连上";
+                } else {
+                    res_text = "5 秒内没连上";
+                }
+            } else if (c != 0) {
+                res_text = "connect 报错";
+            }
+            close(fd);
+        }
+        printf("  net diag %d: dns %d ms → %s | tcp :443 %s, %d ms\n", i, dns_ms, ip, res_text,
+               (int)((esp_timer_get_time() - t0) / 1000));
+    }
+}
+
+/* 下载一个地址, 分阶段计时(建连 / 响应头 / 响应体)。只丢掉内容, 不存不打。排查下载吞吐:
+ * 2026-11-28 板上实测网易云接口的响应体只有几 KB/s, 用它和别的站点对比 */
+static void net_get(const char *url)
+{
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = 12000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+    };
+    int64_t t0 = esp_timer_get_time();
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h == NULL) {
+        printf("  net get: init 失败\n");
+        return;
+    }
+    esp_err_t err = esp_http_client_open(h, 0);
+    int64_t t1 = esp_timer_get_time();
+    int status = 0;
+    size_t got = 0;
+    int64_t t2 = t1, t3 = t1;
+    bool complete = false;
+    if (err == ESP_OK) {
+        (void)esp_http_client_fetch_headers(h);
+        status = esp_http_client_get_status_code(h);
+        t2 = esp_timer_get_time();
+        char *buf = malloc(4096);
+        if (buf != NULL) {
+            for (;;) {
+                int n = esp_http_client_read(h, buf, 4096);
+                if (n <= 0) break;
+                got += (size_t)n;
+            }
+            free(buf);
+        }
+        t3 = esp_timer_get_time();
+        complete = esp_http_client_is_complete_data_received(h);
+    }
+    esp_http_client_cleanup(h);
+    int body_ms = (int)((t3 - t2) / 1000);
+    printf("  net get %s\n", url);
+    printf("    %s | http %d | open %d ms | headers %d ms | body %u bytes, %d ms (%d KB/s)%s\n",
+           esp_err_to_name(err), status, (int)((t1 - t0) / 1000), (int)((t2 - t1) / 1000), (unsigned)got,
+           body_ms, body_ms > 0 ? (int)((uint64_t)got * 1000 / 1024 / (unsigned)body_ms) : 0,
+           complete ? "" : " | 没收全");
+}
+
 static void cmd_net(char *arg)
 {
+    if (arg != NULL && strncmp(arg, "get ", 4) == 0) {
+        net_get(arg + 4);
+        return;
+    }
+    if (arg != NULL && strncmp(arg, "diag", 4) == 0) {
+        net_diag((arg[4] == ' ' && arg[5] != 0) ? arg + 5 : "interface.music.163.com");
+        return;
+    }
     if (arg != NULL && strcmp(arg, "forget") == 0) {
         printf("  net forget: %s\n", esp_err_to_name(app_net_forget_credentials()));
         return;
@@ -473,6 +589,383 @@ static void cmd_login(char *arg)
     if (arg != NULL) printf("  用法: login [refresh|logout]\n");
 }
 
+/* ==================== 歌单 / 取播放地址(M3) ==================== */
+
+static const char *hw_text(unsigned hw, char *buf, size_t cap)
+{
+    if (hw == 0xFFFFFFFFu) snprintf(buf, cap, "还没动过");
+    else snprintf(buf, cap, "%u bytes", hw);
+    return buf;
+}
+
+static void print_songs(size_t first, size_t n)
+{
+    size_t count = app_ncm_lib_count();
+    if (first >= count) {
+        printf("  (没有第 %u 首; 库里 %u 首)\n", (unsigned)first, (unsigned)count);
+        return;
+    }
+    if (n > count - first) n = count - first;
+    for (size_t i = 0; i < n; i++) {
+        const ncm_song_info_t *s = app_ncm_lib_song(first + i);
+        if (s == NULL) break;              /* 载入期间数组被换掉了 */
+        printf("  %4u  id %llu  %us  fee %d  %s  \"%s\" - %s\n", (unsigned)(first + i),
+               (unsigned long long)s->id, (unsigned)(s->duration_ms / 1000), s->fee,
+               s->playable ? "可播" : "不可播", s->name, s->artist);
+    }
+}
+
+/* 向 ncm 任务要一首歌的地址并等结果。结果队列里可能留着上一次超时后迟到的结果(带别的 song_id),
+ * 那些丢掉。地址本身不打印 */
+static bool ask_song_url(uint64_t song_id, ncm_url_result_t *out, TickType_t wait)
+{
+    if (app_ncm_request_url(song_id) != ESP_OK) return false;
+    TickType_t deadline = xTaskGetTickCount() + wait;
+    for (;;) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(deadline - now) <= 0) return false;
+        if (!app_ncm_url_result(out, deadline - now)) return false;
+        if (out->song_id == song_id) return true;
+        printf("  (丢掉一个迟到的结果: 歌 %llu)\n", (unsigned long long)out->song_id);
+    }
+}
+
+/* 播放流走的 CDN 好不好: 取这首歌地址的前 256KB, 最多读 15 秒, 报速度 */
+static void song_speed_test(const ncm_url_result_t *r)
+{
+    enum { WANT = 256 * 1024, LIMIT_MS = 15000 };
+    esp_http_client_config_t cfg = {
+        .url = r->url.url,
+        .timeout_ms = 12000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .buffer_size = 4096,
+    };
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h == NULL) {
+        printf("  ncm speed: init 失败\n");
+        return;
+    }
+    esp_http_client_set_header(h, "Range", "bytes=0-" "262143");
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t err = esp_http_client_open(h, 0);
+    int status = 0;
+    if (err == ESP_OK) {
+        (void)esp_http_client_fetch_headers(h);
+        status = esp_http_client_get_status_code(h);
+    }
+    int64_t t1 = esp_timer_get_time();
+    size_t got = 0;
+    char *buf = malloc(8192);
+    while (err == ESP_OK && buf != NULL) {
+        int left = (int)(LIMIT_MS - (esp_timer_get_time() - t0) / 1000);   /* 15 秒含建连 */
+        if (got >= WANT || left <= 0) break;
+        int n = esp_http_client_read(h, buf, 8192);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    free(buf);
+    esp_http_client_cleanup(h);
+    int ms = (int)((esp_timer_get_time() - t1) / 1000);
+    char host[48];
+    const char *hp = strstr(r->url.url, "://");
+    hp = (hp != NULL) ? hp + 3 : r->url.url;
+    snprintf(host, sizeof(host), "%.40s", hp);
+    char *slash = strchr(host, '/');
+    if (slash != NULL) *slash = 0;
+    printf("  ncm speed %s: %s | http %d | 建连 %d ms | 读 %u 字节用 %d ms",
+           host, esp_err_to_name(err), status, (int)((t1 - t0) / 1000), (unsigned)got, ms);
+    if (ms > 0) printf(" = %d KB/s", (int)((uint64_t)got * 1000 / 1024 / (unsigned)ms));
+    int total_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    printf("%s\n", (got >= WANT) ? " (256KB 读满)" : (total_ms >= LIMIT_MS ? " (到时间上限)" : " (提前结束)"));
+}
+
+static void cmd_ncm(char *arg)
+{
+    char hwbuf[24];
+    if (arg == NULL) {
+        const ncm_playlist_t *pl = app_ncm_lib_playlist();
+        printf("  ncm: 歌单 %s | %u / %u 首 | 任务栈高水位 %s\n", cube_lib_state_word(app_ncm_lib_state()),
+               (unsigned)app_ncm_lib_count(), pl != NULL ? (unsigned)pl->track_count : 0u,
+               hw_text(app_ncm_stack_high_water(), hwbuf, sizeof(hwbuf)));
+        if (pl != NULL) {
+            printf("  ncm: \"%s\"(id %llu)\n", pl->name, (unsigned long long)pl->id);
+        }
+        if (app_ncm_lib_count() != 0) print_songs(0, 5);
+        printf("  用法: ncm list <起点> | ncm load | ncm unload | ncm probe <0-4> | ncm url <序号> | ncm speed <序号>\n");
+    } else if (strncmp(arg, "speed", 5) == 0) {
+        size_t idx = (arg[5] == ' ') ? (size_t)atoi(arg + 6) : 0;
+        const ncm_song_info_t *s = app_ncm_lib_song(idx);
+        if (s == NULL) {
+            printf("  ncm speed: 库里没有第 %u 首\n", (unsigned)idx);
+            return;
+        }
+        ncm_url_result_t r;
+        if (!ask_song_url(s->id, &r, pdMS_TO_TICKS(60000))) {
+            printf("  ncm speed: 60 秒内没有地址\n");
+            return;
+        }
+        if (r.err != ESP_OK || !r.ok) {
+            printf("  ncm speed #%u: 取不到地址(%s, code %d)\n", (unsigned)idx, esp_err_to_name(r.err),
+                   r.url.code);
+            return;
+        }
+        song_speed_test(&r);
+    } else if (strcmp(arg, "load") == 0) {
+        printf("  ncm load: %s\n", esp_err_to_name(app_ncm_debug(NCM_DEBUG_LOAD, 0)));
+    } else if (strcmp(arg, "unload") == 0) {
+        printf("  ncm unload: %s\n", esp_err_to_name(app_ncm_debug(NCM_DEBUG_UNLOAD, 0)));
+    } else if (strncmp(arg, "probe", 5) == 0) {
+        int step = (arg[5] == ' ') ? atoi(arg + 6) : 0;
+        if (step < 0 || step > 6) {
+            printf("  ncm probe: 步骤 0-6\n");
+            return;
+        }
+        /* 探测在 ncm 任务里做, 结果看日志(tag ncm) */
+        printf("  ncm probe %d: %s\n", step, esp_err_to_name(app_ncm_debug(NCM_DEBUG_PROBE, step)));
+    } else if (strncmp(arg, "url", 3) == 0) {
+        /* 取一首歌的地址: 结果里只有结论, 地址本身不打印(带签名参数的播放地址不进日志) */
+        size_t idx = (arg[3] == ' ') ? (size_t)atoi(arg + 4) : 0;
+        const ncm_song_info_t *s = app_ncm_lib_song(idx);
+        if (s == NULL) {
+            printf("  ncm url: 库里没有第 %u 首\n", (unsigned)idx);
+            return;
+        }
+        ncm_url_result_t r;
+        if (!ask_song_url(s->id, &r, pdMS_TO_TICKS(60000))) {
+            printf("  ncm url: 60 秒内没有结果\n");
+            return;
+        }
+        char host[48];
+        const char *hp = strstr(r.url.url, "://");
+        hp = (hp != NULL) ? hp + 3 : r.url.url;
+        snprintf(host, sizeof(host), "%.40s", hp);
+        char *slash = strchr(host, '/');
+        if (slash != NULL) *slash = 0;
+        printf("  ncm url #%u (id %llu): 请求 %s | %s | code %d | %s %s br %d | %u 字节 | %s | 主机 %s\n",
+               (unsigned)idx, (unsigned long long)r.song_id, esp_err_to_name(r.err),
+               r.ok ? "可播" : "播不了", r.url.code, r.url.type, r.url.level, r.url.br,
+               (unsigned)r.url.size, r.url.trial ? "只是试听片段" : "完整", r.ok ? host : "-");
+    } else if (strncmp(arg, "list", 4) == 0) {
+        print_songs((arg[4] == ' ') ? (size_t)atoi(arg + 5) : 0, 20);
+    } else if (strncmp(arg, "fake", 4) == 0) {
+        int n = (arg[4] == ' ') ? atoi(arg + 5) : 30;
+        printf("  ncm fake %d: %s(编造的歌, 调界面用)\n", n, esp_err_to_name(app_ncm_debug(NCM_DEBUG_FAKE, n)));
+    } else {
+        printf("  ncm: 不认识(%s)\n", arg);
+    }
+}
+
+/* ==================== 播放器(M3) ==================== */
+
+static void cmd_play(char *arg)
+{
+    if (arg == NULL) {
+        static const char *const st[] = { "停着", "取地址 / 连接中", "播放中", "暂停" };
+        cube_player_state_t s = app_player_state();
+        unsigned hw = app_player_stack_high_water();
+        char hwbuf[24];
+        printf("  play: %s | 当前第 %d 首, %lu / %lu 毫秒 | 任务栈高水位 %s\n",
+               (unsigned)s < 4 ? st[s] : "?", (int)app_player_index(), (unsigned long)app_player_position_ms(),
+               (unsigned long)app_ncm_lib_count(), hw_text(hw, hwbuf, sizeof(hwbuf)));
+        printf("  用法: play <序号> 从这一首开始播 | play pause / next / prev / stop | play drop 模拟断线\n");
+    } else if (strcmp(arg, "pause") == 0) {
+        app_player_toggle();
+        printf("  play pause: 已请求(播放中 → 暂停; 暂停中 → 续播)\n");
+    } else if (strcmp(arg, "next") == 0) {
+        app_player_next();
+        printf("  play next: 已请求\n");
+    } else if (strcmp(arg, "prev") == 0) {
+        app_player_prev();
+        printf("  play prev: 已请求\n");
+    } else if (strcmp(arg, "stop") == 0) {
+        app_player_stop();
+        printf("  play stop: 已请求\n");
+    } else if (strcmp(arg, "drop") == 0) {
+        app_player_debug(APP_PLAYER_DEBUG_DROP);
+        printf("  play drop: 下一圈循环假装断线(验证续播, 看日志)\n");
+    } else {
+        char *end = NULL;
+        long idx = strtol(arg, &end, 10);
+        if (end == NULL || *end != 0 || idx < 0) {
+            printf("  play: 不认识(%s)\n", arg);
+            return;
+        }
+        printf("  play %ld: %s\n", idx, esp_err_to_name(app_player_play((int32_t)idx)));
+    }
+}
+
+/* ==================== 截屏(没有屏幕也能核对排版) ====================
+ * 把 LVGL 当前画面截下来(RGB565 原始像素, 每行 w×2 字节), 按 base64 分行从 USB 送出去;
+ * 电脑上用 tools/s31pod_console.py shot <文件.bmp> 收(它补上 BMP 文件头), 再用 tools/bmp2png.py
+ * 转成 PNG。
+ *  - 数据直接走 USB-Serial/JTAG 驱动(usb_serial_jtag_write), 不走 stdout: stdout 还会镜像到
+ *    UART0(115200 波特 = 11.5KB/s), 2026-11-28 实测那样传一张要 75 秒;
+ *  - 每一行 base64 都是自足的一段(字节数是 3 的倍数), 中途夹进一条日志也只是丢那一小段;
+ *  - 传的期间把日志关掉; 结尾带全部字节的校验和。 */
+static const char SHOT_B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#define SHOT_MAX_W   460
+#define SHOT_BUF     4096
+static uint8_t *s_shot_buf;                   /* CLI 任务独占; 懒分配落 PSRAM(不占内部 RAM, 也不占 8KB 的栈) */
+static size_t   s_shot_used;
+static uint32_t *s_shot_sum;
+
+/* 驱动的发送环形缓冲不大(默认配置只有几百字节), 一次写不进去这么多: 小块地写, 写不进就等 */
+#define SHOT_CHUNK   128
+static uint32_t s_shot_lost;                  /* 没发出去的字节数 */
+
+static void shot_flush(void)
+{
+    size_t sent = 0;
+    while (sent < s_shot_used) {
+        size_t n = s_shot_used - sent;
+        if (n > SHOT_CHUNK) n = SHOT_CHUNK;
+        int w = usb_serial_jtag_write_bytes(s_shot_buf + sent, n, pdMS_TO_TICKS(2000));
+        if (w <= 0) {
+            s_shot_lost += (uint32_t)(s_shot_used - sent);
+            break;
+        }
+        sent += (size_t)w;
+    }
+    s_shot_used = 0;
+}
+
+/* 一段字节 → base64, 攒进缓冲(缓冲快满就先发出去)。take 每次取 3 的倍数个字节, 行内自足 */
+static void shot_b64_print(const uint8_t *p, size_t n)
+{
+    char line[81];
+    for (size_t i = 0; i < n; i++) *s_shot_sum += p[i];
+    while (n > 0) {
+        size_t take = (n < 57) ? n : 57;          /* 57 字节 → 76 个字符 */
+        size_t o = 0;
+        for (size_t i = 0; i < take; i += 3) {
+            uint32_t v = (uint32_t)p[i] << 16;
+            if (i + 1 < take) v |= (uint32_t)p[i + 1] << 8;
+            if (i + 2 < take) v |= p[i + 2];
+            line[o++] = SHOT_B64[(v >> 18) & 63];
+            line[o++] = SHOT_B64[(v >> 12) & 63];
+            line[o++] = (i + 1 < take) ? SHOT_B64[(v >> 6) & 63] : '=';
+            line[o++] = (i + 2 < take) ? SHOT_B64[v & 63] : '=';
+        }
+        line[o++] = '\n';
+        if (s_shot_used + o > SHOT_BUF) shot_flush();
+        memcpy(s_shot_buf + s_shot_used, line, o);
+        s_shot_used += o;
+        p += take;
+        n -= take;
+    }
+}
+
+static void cmd_shot(void)
+{
+    lv_draw_buf_t *buf = NULL;
+    if (lvgl_port_lock(pdMS_TO_TICKS(3000))) {
+        buf = lv_snapshot_take(lv_screen_active(), LV_COLOR_FORMAT_RGB565);
+        lvgl_port_unlock();
+    }
+    if (buf == NULL) {
+        printf("  shot: 截屏失败(拿不到 LVGL 锁, 或内存不够)\n");
+        return;
+    }
+    int32_t w = buf->header.w, h = buf->header.h, stride = buf->header.stride;
+    if (cube_psram_static((void **)&s_shot_buf, SHOT_BUF) == NULL) {
+        printf("  shot: 内存不够\n");
+        lv_draw_buf_destroy(buf);
+        return;
+    }
+    if (w <= 0 || h <= 0 || w > SHOT_MAX_W) {
+        printf("  shot: 画面尺寸不对(%ld x %ld)\n", (long)w, (long)h);
+        lv_draw_buf_destroy(buf);
+        return;
+    }
+    uint32_t sum = 0;
+    s_shot_sum = &sum;
+    s_shot_used = 0;
+    s_shot_lost = 0;
+    esp_log_level_t old_level = esp_log_level_get("*");
+    esp_log_level_set("*", ESP_LOG_NONE);
+    fflush(stdout);
+    int64_t t0 = esp_timer_get_time();
+    printf("SHOT-BEGIN %ld %ld\n", (long)w, (long)h);
+    fflush(stdout);
+    for (int32_t y = 0; y < h; y++) {
+        shot_b64_print(buf->data + (size_t)y * (size_t)stride, (size_t)w * 2);
+    }
+    shot_flush();
+    esp_log_level_set("*", old_level);
+    lv_draw_buf_destroy(buf);
+    printf("SHOT-END %u\n", (unsigned)(sum & 0xFFFF));
+    printf("  shot: %ld x %ld, %u 字节, %d 毫秒%s\n", (long)w, (long)h, (unsigned)((uint32_t)w * (uint32_t)h * 2),
+           (int)((esp_timer_get_time() - t0) / 1000),
+           s_shot_lost != 0 ? "(有字节没发出去!)" : "");
+}
+
+/* ==================== 注入触摸(调界面) ==================== */
+
+static void cmd_tap(char *arg)
+{
+    int x = -1, y = -1;
+    if (arg == NULL || sscanf(arg, "%d %d", &x, &y) != 2 || x < 0 || x >= 460 || y < 0 || y >= 460) {
+        printf("  用法: tap <x> <y>   在这个点按一下(屏幕坐标 0..459)\n");
+        return;
+    }
+    printf("  tap (%d, %d): %s\n", x, y, esp_err_to_name(ui_port_touch_inject(x, y, x, y, 120)));
+}
+
+static void cmd_drag(char *arg)
+{
+    int x0 = -1, y0 = -1, x1 = -1, y1 = -1;
+    int ms = 300;
+    int n = (arg != NULL) ? sscanf(arg, "%d %d %d %d %d", &x0, &y0, &x1, &y1, &ms) : 0;
+    bool ok = n >= 4 && x0 >= 0 && x0 < 460 && y0 >= 0 && y0 < 460 && x1 >= 0 && x1 < 460 && y1 >= 0 && y1 < 460;
+    if (!ok) {
+        printf("  用法: drag <x0> <y0> <x1> <y1> [毫秒=300]   从一点拖到另一点再松开\n");
+        return;
+    }
+    printf("  drag (%d, %d) → (%d, %d) %d ms: %s\n", x0, y0, x1, y1, ms,
+           esp_err_to_name(ui_port_touch_inject(x0, y0, x1, y1, ms)));
+}
+
+/* ==================== 控件树(排障) ====================
+ * 当前屏幕上每个控件的类名、绝对坐标、大小、是否隐藏; 标签带前 24 个字节。配合 shot 用:
+ * 画面上少了个东西时, 先看它是在、是被藏了、还是被挪到别处 */
+static const char *obj_kind(lv_obj_t *o)
+{
+    if (lv_obj_check_type(o, &lv_label_class)) return "label";
+    if (lv_obj_check_type(o, &lv_button_class)) return "button";
+    if (lv_obj_check_type(o, &lv_canvas_class)) return "canvas";
+    if (lv_obj_check_type(o, &lv_slider_class)) return "slider";
+    return "obj";
+}
+
+static void utree_dump(lv_obj_t *o, int depth)
+{
+    lv_area_t a;
+    lv_obj_get_coords(o, &a);
+    printf("  %*s%s%-8s x=%d y=%d w=%d h=%d", depth * 2, "",
+           lv_obj_is_hidden(o) ? "[隐] " : "      ", obj_kind(o), (int)a.x1, (int)a.y1,
+           (int)(a.x2 - a.x1 + 1), (int)(a.y2 - a.y1 + 1));
+    if (lv_obj_check_type(o, &lv_label_class)) {
+        char t[25];
+        snprintf(t, sizeof(t), "%s", lv_label_get_text(o));
+        printf("  \"%s\"", t);
+    }
+    printf("\n");
+    uint32_t n = lv_obj_get_child_count(o);
+    for (uint32_t i = 0; i < n && depth < 5; i++) utree_dump(lv_obj_get_child(o, (int32_t)i), depth + 1);
+}
+
+static void cmd_utree(void)
+{
+    if (!lvgl_port_lock(pdMS_TO_TICKS(2000))) {
+        printf("  utree: 拿不到 LVGL 锁\n");
+        return;
+    }
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_update_layout(scr);
+    utree_dump(scr, 0);
+    lvgl_port_unlock();
+}
+
 /* ==================== 命令分发 ==================== */
 
 static void handle_line(char *line)
@@ -496,10 +989,20 @@ static void handle_line(char *line)
                "  ls [目录]      SD 卡目录 | sdretry 重挂载 | sdprobe 自检 | sdrd <文件> [次数] 测速\n"
                "  sdtest [MB]    SD 读写自检\n"
                "  prov | prov start | prov stop   配网窗口(状态 / 开 / 关)\n"
-               "  page <touch|prov|net|login|auto>  调试: 强制显示某一页(auto = 交还自动流程)\n"
-               "  net [forget|dummy]  WiFi 链路与凭据有无 | forget 忘掉已存的 WiFi | dummy 存假凭据(自检用)\n"
+               "  page <touch|prov|net|login|home|auto>  调试: 强制显示某一页(auto = 交还自动流程)\n"
+               "  net [forget|dummy|diag [主机]]  WiFi 链路与凭据有无 | forget 忘掉已存的 WiFi | dummy 存假凭据(自检用)\n"
+               "                                     | diag 网络分段计时(DNS / TCP 连接, 各 3 次; 默认测网易云接口的域名)\n"
+               "                                     | get <http地址> 下载测速(分阶段计时, 只丢不存; 12 秒超时)\n"
                "  scan           扫描周边 WiFi(不打热点名)\n"
                "  login | login refresh | login logout   网易云登录态(状态 / 刷新二维码 / 退出登录)\n"
+               "  ncm            喜欢的音乐: 状态与前 5 首 | ncm list <起点> 再列 20 首 | ncm load / unload 重载 / 丢掉\n"
+               "  ncm probe <0-6>  探测接口形态(0 全部 / 1 歌单列表 / 2 歌单详情 / 3 歌曲详情 / 4 取址 / 5 喜欢列表), 看日志\n"
+               "                                     | probe 6 喜欢列表与歌单详情两种拿法的顺序对比\n"
+               "  ncm url <序号>  取这一首的播放地址(只打印结论, 不打印地址) | ncm speed <序号>  读前 256KB 测播放流速度\n"
+               "  play            播放器状态 | play <序号> 从这一首开始播 | play pause(暂停 / 续播) / next / prev / stop | drop 模拟断线\n"
+               "  shot           截屏: 当前画面按 base64 送出(电脑上 tools/s31pod_console.py shot <文件.bmp>)\n"
+"  utree          当前页面的控件树(类名 / 坐标 / 大小 / 是否隐藏): 画面上少了东西时先看它\n"
+               "  tap <x> <y>    注入一次点按 | drag <x0> <y0> <x1> <y1> [毫秒] 注入一次拖动(没有手指也能调界面)\n"
                "  reboot         软复位\n");
     } else if (strcmp(line, "mem") == 0) {
         mem_budget_dump();
@@ -554,6 +1057,18 @@ static void handle_line(char *line)
         cmd_scan();
     } else if (strcmp(line, "login") == 0) {
         cmd_login(arg);
+    } else if (strcmp(line, "ncm") == 0) {
+        cmd_ncm(arg);
+    } else if (strcmp(line, "play") == 0) {
+        cmd_play(arg);
+    } else if (strcmp(line, "shot") == 0) {
+        cmd_shot();
+    } else if (strcmp(line, "utree") == 0) {
+        cmd_utree();
+    } else if (strcmp(line, "tap") == 0) {
+        cmd_tap(arg);
+    } else if (strcmp(line, "drag") == 0) {
+        cmd_drag(arg);
     } else if (strcmp(line, "reboot") == 0) {
         printf("  rebooting...\n");
         fflush(stdout);

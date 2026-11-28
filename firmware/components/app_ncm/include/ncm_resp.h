@@ -10,7 +10,10 @@
  *     响应 code 是 200 而 account / profile 都是 null。
  *   - api-enhanced 现行代码: 800 / 801 / 802 / 803 四个返回码; 803 时登录 cookie 来自响应头
  *     的多条 Set-Cookie(它把 res.headers['set-cookie'] 拼进 body)。
- *   - 803 成功响应的真实形态【待验证】: 要等用户扫码后在板上确认(见 docs/开发台账.md)。
+ *   - 2026-11-28 板上实测(用户扫码): 803 一次下发 12 个 Set-Cookie, 形态有过两种 —— 12 个里有
+ *     MUSIC_U(834 字符), 或者没有 MUSIC_U 而是 MUSIC_R_U(162 字符)+ MUSIC_R_T / MUSIC_A_T。
+ *   - 歌单、歌曲详情、取播放地址三个接口的形态: 2026-11-28 在已登录的板上探测后定下来
+ *     (tools 里没有匿名探测的办法 —— 这三个接口都要登录态), 见 docs/开发台账.md 批次 M3。
  */
 #pragma once
 
@@ -28,6 +31,9 @@ extern "C" {
  * credstore 单条凭据上限一致(1024, 值最长 1015 字符) */
 #define NCM_COOKIE_MAX   1024
 #define NCM_NICK_MAX     64      /* 昵称(UTF-8, 超长按字符边界截断) */
+#define NCM_RESP_OK        0
+#define NCM_RESP_BAD_JSON (-1)    /* 不是合法 JSON */
+#define NCM_RESP_BAD_SHAPE (-2)   /* 是 JSON, 但不是预期的样子(code 不对、缺字段…) */
 
 /* 登录二维码的内容 = 这个前缀 + unikey(社区通行做法, api-enhanced 的文档同此)。
  * 2026-11-28 电脑上确认这个地址是能打开的网易云登录页; 能不能被 App 的扫码器认出来
@@ -98,6 +104,71 @@ typedef struct {
  * 已登录 = code 200 且 profile 是对象(昵称取 profile.nickname, uid 取 profile.userId,
  * 没有再取 account.id); 其余一律按未登录处理 */
 int ncm_resp_account(const char *json, ncm_account_resp_t *out);
+
+/* ==================== M3: 歌单 / 歌曲详情 / 播放地址 ==================== */
+
+#define NCM_TITLE_MAX    96      /* 歌名、歌手、歌单名(UTF-8, 超长按字符边界截断) */
+#define NCM_URL_MAX      512     /* 剥离 query 之后的播放地址 */
+
+typedef struct {
+    uint64_t id;
+    char     name[NCM_TITLE_MAX];
+    uint32_t track_count;        /* 歌单里的歌曲数(trackCount) */
+    int      special_type;       /* 歌单类型: 5 = "喜欢的音乐"那个歌单; 没有这个字段 = -1 */
+} ncm_playlist_t;
+
+/* 用户歌单列表的响应 → 找到"喜欢的音乐"歌单。顺序: specialType == 5 的那个 → 名字以
+ * "喜欢的音乐"结尾的第一个 → 列表里的第一个。
+ * 返回 NCM_RESP_OK / NCM_RESP_BAD_JSON / NCM_RESP_BAD_SHAPE(code 不是 200 或列表为空) */
+int ncm_resp_liked_playlist(const char *json, ncm_playlist_t *out);
+
+/* "喜欢的音乐"的歌曲 id 列表(/api/song/like/get, 参数 uid)的响应 → 全部 id(写进 ids, 最多 max 个)。
+ * 响应: {"ids":[…],"checkPoint":…,"code":200}。*count = 写入的个数。M3 起这是取 id 的主路径
+ * (响应只有几 KB; 歌单列表 + 歌单详情两条路加起来 150KB), 歌单那条路留作兜底 */
+int ncm_resp_like_ids(const char *json, uint64_t *ids, size_t max, size_t *count);
+
+/* 歌单详情的响应 → 全部歌曲 id(写进 ids, 最多 max 个)。*count = 写入的个数,
+ * *total = 歌单里的歌曲总数(trackCount; 没有这个字段 = 写入的个数)。
+ * 歌曲 id 在 playlist.trackIds[].id; 一次请求拿不全的情形【还没遇到过】, total 大于 count 时
+ * 调用方按未取完处理 */
+int ncm_resp_playlist_track_ids(const char *json, uint64_t *ids, size_t max,
+                                size_t *count, uint32_t *total);
+
+typedef struct {
+    uint64_t    id;
+    char        name[NCM_TITLE_MAX];
+    char        artist[NCM_TITLE_MAX];
+    uint32_t    duration_ms;     /* dt; 没有 = 0 */
+    int8_t      fee;             /* songs[].fee: 0 / 1(VIP) / 4(付费) / 8(非会员可听低音质); 没有 = -1 */
+    bool        priv_known;      /* 响应的 privileges[] 里有这首歌 */
+    bool        playable;        /* privileges: st == 0 且 pl > 0(只是提示; 能不能播以取地址为准) */
+} ncm_song_info_t;
+
+/* 歌曲详情(批量)的响应(songs[] + privileges[], 按 id 对应) → 每首歌的名字、歌手、时长、可播性。
+ * 放不下的歌不输出(*skipped 计数; 可空)。返回同上 */
+int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max,
+                          size_t *count, size_t *skipped);
+
+typedef struct {
+    bool     ok;                 /* code 200 且地址非空 */
+    int      code;               /* data[0].code(没有 = -1): 200 正常; 404 无版权; 其他见日志 */
+    char     url[NCM_URL_MAX];   /* 剥离 query 之后的地址; ok 为假时是空串 */
+    int      br;                 /* 实际码率(bps); 没有 = 0 */
+    uint64_t size;               /* 文件大小(字节); 没有 = 0 */
+    int32_t  expi_s;              /* 地址多少秒后过期(expi); 没有 = 0 */
+    bool     trial;              /* freeTrialInfo 非空: 服务器只给试听片段 */
+    char     level[12];          /* 音质等级("standard" / "exhigh" …); 没有 = 空串 */
+    char     type[12];           /* 文件格式("mp3" / "flac" …); 没有 = 空串。播放器只解 mp3 */
+} ncm_song_url_t;
+
+/* 取播放地址(/api/song/enhance/player/url 或 /weapi/song/enhance/player/url)的响应。
+ * 响应体 code 不是 200(例如登录态失效的 301)时返回 NCM_RESP_BAD_SHAPE, *out->code 是那个 code */
+int ncm_resp_song_url(const char *json, ncm_song_url_t *out);
+
+/* 把一份 JSON 的"形态"写成一行给人看: 对象列出字段名和类型, 数组给出长度和第一个元素的形态。
+ * **不含任何值的内容**(字符串只给长度) —— 用来在板上探测没见过的响应、以后排查形态变化。
+ * depth 是往下看几层; 写满 cap 就停。返回写入的字节数 */
+size_t ncm_resp_shape(const char *json, int depth, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

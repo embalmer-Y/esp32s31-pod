@@ -43,6 +43,8 @@
 #include "app_board.h"
 #include "app_storage.h"
 #include "app_session.h"
+#include "app_ncm.h"
+#include "app_player.h"
 #include "app_ui.h"
 
 #include "cli.h"
@@ -162,6 +164,22 @@ void app_main(void)
     esp_err_t ferr = flow_start();
     if (ferr != ESP_OK) {
         ESP_LOGE(TAG, "flow degraded: %s", esp_err_to_name(ferr));
+    }
+    /* 歌单缓存 + 取地址服务(DESIGN.md §5.3): 登录成功后自己载入"喜欢的音乐"。
+     * 登录态的来源接到 app_session 上; 任务栈在 PSRAM, 读 NVS 的事都由登录态任务代做 */
+    ncm_deps_t ndeps = {
+        .get_cookie = app_session_cookie,
+        .get_uid = app_session_uid,
+        .logged_in = app_session_logged_in,
+    };
+    esp_err_t ncerr = app_ncm_start(&ndeps);
+    if (ncerr != ESP_OK) {
+        ESP_LOGE(TAG, "ncm degraded: %s", esp_err_to_name(ncerr));
+    }
+    /* 播放器(DESIGN.md §5.4): 混音器已在上面跑起来, 这里建它的网络音源和任务 */
+    esp_err_t perr = app_player_start();
+    if (perr != ESP_OK) {
+        ESP_LOGE(TAG, "player degraded: %s", esp_err_to_name(perr));
     }
 
     /* ---- 5. 显示(独立失败域) ---- */

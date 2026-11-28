@@ -32,6 +32,8 @@
 #include "app_ui.h"
 #include "app_prov_web.h"
 #include "app_session.h"
+#include "app_ncm.h"
+#include "app_player.h"
 #include "drv_display.h"
 #include "drv_touch.h"
 #include "drv_board.h"
@@ -82,7 +84,24 @@ _Static_assert(UI_SAME(UI_LOGIN_OFFLINE, CUBE_LOGIN_OFFLINE) && UI_SAME(UI_LOGIN
                "ui_login_state_t 与 cube_login_state_t 的数值必须一致");
 #undef UI_SAME
 
+/* M3: 歌单 / 播放器 / 提示的枚举同样要和事件总线上的数值一致 */
+#define UI_SAME(a, b) ((int)(a) == (int)(b))
+_Static_assert(UI_SAME(UI_LIB_NONE, CUBE_LIB_NONE) && UI_SAME(UI_LIB_LOADING, CUBE_LIB_LOADING) &&
+               UI_SAME(UI_LIB_READY, CUBE_LIB_READY) && UI_SAME(UI_LIB_EMPTY, CUBE_LIB_EMPTY) &&
+               UI_SAME(UI_LIB_ERROR, CUBE_LIB_ERROR),
+               "ui_lib_state_t 与 cube_lib_state_t 的数值必须一致");
+_Static_assert(UI_SAME(UI_PLAYER_IDLE, CUBE_PLAYER_IDLE) && UI_SAME(UI_PLAYER_LOADING, CUBE_PLAYER_LOADING) &&
+               UI_SAME(UI_PLAYER_PLAYING, CUBE_PLAYER_PLAYING) && UI_SAME(UI_PLAYER_PAUSED, CUBE_PLAYER_PAUSED),
+               "ui_player_state_t 与 cube_player_state_t 的数值必须一致");
+_Static_assert(UI_SAME(UI_TOAST_NONE, CUBE_PLAYER_TOAST_NONE) && UI_SAME(UI_TOAST_SKIP, CUBE_PLAYER_TOAST_SKIP) &&
+               UI_SAME(UI_TOAST_NET, CUBE_PLAYER_TOAST_NET) &&
+               UI_SAME(UI_TOAST_ALL_SKIP, CUBE_PLAYER_TOAST_ALL_SKIP) &&
+               UI_SAME(UI_TOAST_TRIAL, CUBE_PLAYER_TOAST_TRIAL),
+               "ui_toast_t 与 cube_player_toast_t 的数值必须一致");
+#undef UI_SAME
+
 static bool s_login_dirty = true;          /* 登录快照还没同步进模型 */
+static bool s_lib_dirty = true;            /* 歌单快照还没同步进模型 */
 
 /* 把登录态组件的快照整体抄进模型(状态 / 文案 / 昵称 / 二维码)。登录事件只在状态变化时发
  * 一次, 丢一条屏幕就会停在旧状态上, 所以: 事件里允许短暂等锁; 等不到就留着 dirty,
@@ -104,6 +123,26 @@ static void sync_login(bool can_wait)
     s_model.login_qr_size = qrn;
     unlock_model();
     s_login_dirty = false;
+}
+
+/* 歌单的标量和名字抄进模型(歌名不进模型: 页面按序号经 ui_ctl_lib_row 向歌单组件要)。
+ * 本函数在 ncm 任务(发事件的那一个)或定时器任务里被调: 读 app_ncm 的只读接口 */
+static void sync_library(bool can_wait)
+{
+    if (!(can_wait ? (!s_ui_ready || lvgl_port_lock(pdMS_TO_TICKS(200))) : lock_model())) return;
+    s_model.lib_state = (ui_lib_state_t)app_ncm_lib_state();
+    s_model.lib_count = (uint32_t)app_ncm_lib_count();
+    const ncm_playlist_t *pl = app_ncm_lib_playlist();
+    copy_str(s_model.lib_name, sizeof(s_model.lib_name), pl != NULL ? pl->name : "");
+    unlock_model();
+    s_lib_dirty = false;
+}
+
+/* 播放器的标量抄进模型(便宜, 每次节拍都抄; 事件只负责把提示及时送到) */
+static void sync_player(void)
+{
+    s_model.player_state = app_player_state();
+    s_model.player_index = app_player_index();
 }
 
 /* 生成配网页地址的二维码位图(DESIGN.md §5.1: 屏上的二维码指向 http://192.168.4.1)。
@@ -182,6 +221,20 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
         if (data == NULL || len != sizeof(cube_login_evt_t)) break;
         sync_login(true);
         break;
+    case CUBE_EVT_LIBRARY:
+        /* 歌单的总数只在事件里带着(载入中就知道一共多少首) */
+        if (data == NULL || len != sizeof(cube_library_evt_t)) break;
+        s_model.lib_total = ((const cube_library_evt_t *)data)->total;
+        sync_library(true);
+        break;
+    case CUBE_EVT_PLAYER:
+        if (data == NULL || len != sizeof(cube_player_evt_t)) break;
+        sync_player();
+        if (((const cube_player_evt_t *)data)->toast != CUBE_PLAYER_TOAST_NONE) {
+            s_model.toast = (ui_toast_t)((const cube_player_evt_t *)data)->toast;
+            s_model.toast_seq++;             /* 页面看到序号变了就重新显示 2 秒 */
+        }
+        break;
     default:
         break;
     }
@@ -197,8 +250,10 @@ static void port_tick_cb(void *arg)
     }
     s_model.time_synced = app_board_time_synced();
 
-    /* 登录快照: 上次没抄成(等不到锁)的在这里补 */
+    /* 登录 / 歌单快照: 上次没抄成(等不到锁)的在这里补 */
     if (s_login_dirty) sync_login(false);
+    if (s_lib_dirty) sync_library(false);
+    sync_player();
 
     /* WiFi 链路信息: 只在联网状态页用得到才读(WiFi 驱动的查询放在定时器任务里, 越少越好) */
     if (s_model.net != UI_NET_OFF) {
@@ -275,10 +330,50 @@ static bool s_tp_down;
 static volatile bool s_tp_log = true;      /* 按下/松开边沿日志(首板校准期常开, M4 关) */
 static uint32_t s_tp_read_fail;            /* I2C 读失败累计 */
 
+/* ---- 调试: 注入触摸(CLI `tap` / `drag`)。没有手指也能验证点击和滚动: 注入期间 tp_read_cb 不读
+ * 触摸芯片, 按这里给的轨迹报点(dur_ms 内从 (x0, y0) 匀速移到 (x1, y1), 然后松开; 点一下就是
+ * 起终点相同)。只许一拍注入: 上一个还没走完就拒绝 ---- */
+static struct {
+    volatile bool on;
+    int64_t t0_us;
+    int     dur_ms;
+    int     x0, y0, x1, y1;
+} s_inject;
+
+esp_err_t ui_port_touch_inject(int x0, int y0, int x1, int y1, int dur_ms)
+{
+    if (s_tp == NULL) return ESP_ERR_INVALID_STATE;
+    if (dur_ms < 50) dur_ms = 50;
+    if (dur_ms > 5000) dur_ms = 5000;
+    if (s_inject.on) return ESP_ERR_INVALID_STATE;
+    s_inject.x0 = x0;
+    s_inject.y0 = y0;
+    s_inject.x1 = x1;
+    s_inject.y1 = y1;
+    s_inject.dur_ms = dur_ms;
+    s_inject.t0_us = esp_timer_get_time();
+    s_inject.on = true;                     /* tp_read_cb 在 LVGL 任务里读 */
+    return ESP_OK;
+}
+
 /* 在 LVGL 任务上下文、持 LVGL 锁时被调用(esp_lvgl_port 的任务循环) */
 static void tp_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
+    if (s_inject.on) {
+        int ms = (int)((esp_timer_get_time() - s_inject.t0_us) / 1000);
+        if (ms >= s_inject.dur_ms) {
+            s_inject.on = false;
+            data->state = LV_INDEV_STATE_RELEASED;
+            data->point.x = (int16_t)s_inject.x1;
+            data->point.y = (int16_t)s_inject.y1;
+            return;
+        }
+        data->point.x = (int16_t)(s_inject.x0 + (s_inject.x1 - s_inject.x0) * ms / s_inject.dur_ms);
+        data->point.y = (int16_t)(s_inject.y0 + (s_inject.y1 - s_inject.y0) * ms / s_inject.dur_ms);
+        data->state = LV_INDEV_STATE_PRESSED;
+        return;
+    }
     if (s_tp == NULL) {
         data->state = LV_INDEV_STATE_RELEASED;
         return;
@@ -410,4 +505,39 @@ void ui_ctl_set_brightness(int percent)
 void ui_ctl_login_refresh(void)
 {
     app_session_refresh_qr();
+}
+
+/* ---- M3: 歌单 / 播放 ---- */
+
+/* 页面在 LVGL 任务里按序号要一首歌(整首拷贝, 不留指针) */
+bool ui_ctl_lib_row(int index, ui_lib_row_t *out)
+{
+    if (out == NULL || index < 0) return false;
+    memset(out, 0, sizeof(*out));
+    ncm_song_info_t s;
+    if (!app_ncm_lib_song_copy((size_t)index, &s)) return false;
+    out->valid = true;
+    /* 播不了 = 服务器说了这个账号没权限(st / pl), 或者播放器试过取不到地址。没拿到可播性
+     * 信息的先按能播显示, 以取地址的结果为准 */
+    out->unplayable = s.priv_known && !s.playable;
+    copy_str(out->name, sizeof(out->name), s.name);
+    copy_str(out->artist, sizeof(out->artist), s.artist);
+    out->duration_ms = s.duration_ms;
+    return true;
+}
+
+void ui_ctl_play(int index)
+{
+    esp_err_t err = app_player_play(index);
+    if (err != ESP_OK) ESP_LOGW(TAG, "play %d: %s", index, esp_err_to_name(err));
+}
+
+void ui_ctl_toggle(void)
+{
+    app_player_toggle();
+}
+
+void ui_ctl_next(void)
+{
+    app_player_next();
 }

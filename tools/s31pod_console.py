@@ -5,6 +5,7 @@
   python3 tools/s31pod_console.py identify
   python3 tools/s31pod_console.py capture [--reset] [--secs 30] [--log 文件]
   python3 tools/s31pod_console.py cmd [--wait 2] [--max 10] <命令> [<命令> ...]
+  python3 tools/s31pod_console.py shot [--pre <命令>]... [--max 60] <输出.bmp>
 
 identify : 只列出匹配到的端口与访问权限(不打开, 不需要串口权限)。
 capture  : 抓取串口输出, 原样回显到标准输出并写到 --log(默认 /tmp/s31pod_console.log)。
@@ -12,6 +13,9 @@ capture  : 抓取串口输出, 原样回显到标准输出并写到 --log(默认
            几百毫秒日志会丢, 这是 USB-Serial/JTAG 的固有特性。
 cmd      : 发送 CLI 命令并打印回显。每条命令等到连续 --wait 秒没有新输出, 或达到 --max 秒。
            CLI 每 ≤100ms 轮询一次 USB 输入, 命令里有中文也可以(UTF-8 直通)。
+shot     : 截屏(2026-11-28 加, M3): 让板子把 LVGL 当前画面(RGB565 原始像素)按 base64 分行送出来,
+           收成 BMP(自上而下、24 位)。设备端传的期间会关日志; 结尾有校验和, 对不上自动重试。
+           看图: python3 tools/bmp2png.py <文件.bmp>(用系统 python3, 要 Pillow)。
 
 端口识别 —— 只操作这块板: VID 303a / PID 1001 且 USB 序列号等于 --serial
 (默认 1C:29:04:D1:5B:F8, 2026-11-27 首次接入时记下)。经 /dev/serial/by-id 定位,
@@ -27,6 +31,7 @@ DTR/RTS 约定(USB-Serial/JTAG 外设: EN = !(RTS 且 !DTR), 启动模式脚 = !
 烧录不经本工具, 走 idf.py/esptool 且每次都要用户当次明确许可。
 """
 import argparse
+import base64
 import errno
 import glob
 import os
@@ -199,6 +204,104 @@ def cmd_cmd(args):
     return 0
 
 
+B64_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
+def bmp_header(w, h):
+    """24 位、自上而下的 BMP 文件头(54 字节)"""
+    import struct
+    row = w * 3
+    image_size = row * h
+    return struct.pack("<2sIHHI", b"BM", 54 + image_size, 0, 0, 54) + \
+        struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 24, 0, image_size, 0, 0, 0, 0)
+
+
+def cmd_shot(args):
+    """截屏: 发 `shot`, 收到 SHOT-END 为止。数据是 RGB565 原始像素(每行 w×2 字节)的 base64,
+    每行 base64 自足(字节数是 3 的倍数), 夹进来的别的行(日志 / 回显)跳过并计数。
+    校验和对不上自动重试(最多 --tries 次)。"""
+    ser = open_board(args.serial)
+    ser.timeout = 0.5
+    try:
+        ser.read(4096)                              # 丢掉积压输出
+        for attempt in range(1, args.tries + 1):
+            rc, data, dims = shot_once(ser, args.max, args.pre, args.delay)
+            if rc == 0:
+                break
+            print(f"shot: 第 {attempt} 次没成功({rc}), 重试" if attempt < args.tries else f"shot: {rc}")
+        if rc != 0:
+            return 1
+        w, h = dims
+        rows = bytearray()
+        for y in range(h):                          # RGB565(小端) → RGB888
+            row = data[y * w * 2:(y + 1) * w * 2]
+            out = bytearray(w * 3)
+            for x in range(w):
+                px = row[2 * x] | (row[2 * x + 1] << 8)
+                # BMP 的像素按 B, G, R 存
+                out[3 * x] = (px & 0x1F) << 3
+                out[3 * x + 1] = ((px >> 5) & 0x3F) << 2
+                out[3 * x + 2] = ((px >> 11) & 0x1F) << 3
+            rows += out
+        with open(args.out, "wb") as f:
+            f.write(bmp_header(w, h))
+            f.write(rows)
+        print(f"shot: {w}x{h} → {args.out}({len(rows) + 54} 字节)")
+        return 0
+    finally:
+        close_quietly(ser)
+
+
+def shot_once(ser, max_secs, pre=(), delay=0.0):
+    """发一次 `shot` 并收数据。返回 (0, 像素字节, (w, h)) 或 (错误说明, None, None)。
+    pre 里的命令在 `shot` 之前紧挨着发(抓 2 秒就消失的提示用)"""
+    for c in pre:
+        ser.write((c + "\n").encode("utf-8"))
+    if pre and delay > 0:
+        ser.read(65536)                     # 等的期间把输出读走(不清会积压)
+        time.sleep(delay)
+    ser.write(b"shot\n")
+    t0 = time.time()
+    dims = None
+    chunks = []
+    skipped = 0
+    sum_want = None
+    buf = b""
+    while time.time() - t0 < max_secs and sum_want is None:
+        data = ser.read(16384)
+        if not data:
+            continue
+        buf += data
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            s = line.decode("ascii", errors="replace").strip()
+            if s.startswith("SHOT-BEGIN"):
+                dims = tuple(int(v) for v in s.split()[1:3])
+                continue
+            if s.startswith("SHOT-END"):
+                sum_want = int(s.split()[1])
+                break
+            if dims is None or not s or any(c not in B64_CHARS for c in s.encode("ascii")):
+                skipped += 1
+                continue
+            try:
+                chunks.append(base64.b64decode(s, validate=True))
+            except ValueError:
+                skipped += 1
+    if sum_want is None:
+        return f"{max_secs:g} 秒内没收到结尾(收到 {sum(len(c) for c in chunks)} 字节)", None, None
+    data = b"".join(chunks)
+    w, h = dims
+    want_bytes = w * h * 2
+    got_sum = sum(data) & 0xFFFF
+    elapsed = time.time() - t0
+    if len(data) != want_bytes or got_sum != sum_want:
+        return (f"数据不完整 —— {len(data)} / {want_bytes} 字节, 校验和 {got_sum} / {sum_want}"
+                f"(跳过 {skipped} 行, {elapsed:.1f} 秒)"), None, None
+    print(f"shot: 传输 {want_bytes} 字节用 {elapsed:.1f} 秒({want_bytes / elapsed / 1024:.0f} KB/s), 跳过 {skipped} 行")
+    return 0, data, dims
+
+
 def main():
     parser = argparse.ArgumentParser(description="S31 Pod USB-Serial/JTAG 控制台小工具")
     parser.add_argument("--serial", default=SERIAL_DEFAULT, help="板的 USB 序列号")
@@ -218,6 +321,14 @@ def main():
     p.add_argument("--max", type=float, default=10.0, help="每条命令读取上限秒数")
     p.add_argument("commands", nargs="+")
     p.set_defaults(func=cmd_cmd)
+
+    p = sub.add_parser("shot", help="截屏: 把板子当前的 LVGL 画面收成 BMP 文件")
+    p.add_argument("--max", type=float, default=60.0, help="最长等多少秒")
+    p.add_argument("--tries", type=int, default=3, help="校验不过时最多重试几次")
+    p.add_argument("--pre", action="append", default=[], help="截图前先发的 CLI 命令(可多次)")
+    p.add_argument("--delay", type=float, default=0.0, help="前置命令之后等多少秒再截(抓 2 秒的提示用)")
+    p.add_argument("out", help="输出 .bmp 文件")
+    p.set_defaults(func=cmd_shot)
 
     args = parser.parse_args()
     return args.func(args)

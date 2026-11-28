@@ -25,6 +25,8 @@ void ui_port_ui_ready(void);
 
 /* CLI 排障: 读一拍触摸 / 边沿日志开关 / 累计读失败次数 */
 esp_err_t ui_port_touch_sample(drv_touch_sample_t *out);
+/* 调试: 注入一次触摸 —— dur_ms 内从 (x0, y0) 匀速移到 (x1, y1) 然后松开(点一下 = 起终点相同) */
+esp_err_t ui_port_touch_inject(int x0, int y0, int x1, int y1, int dur_ms);
 void ui_port_touch_log(bool on);
 bool ui_port_touch_log_enabled(void);
 uint32_t ui_port_touch_fail_count(void);

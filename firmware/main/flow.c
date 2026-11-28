@@ -6,6 +6,7 @@
  * 任务(栈约 3.6KB)里 —— app_prov_web_start() 结束时会打印调用者的栈高水位, 上板核对。
  *
  * M2: 有网之后进登录页(DESIGN.md §2); 登录、歌单由 app_session 自己跑, 这里只管"显示哪一页"。
+ * M3: 登录之后进主页(歌单在后台载入, 主页自己显示载入状态)。
  */
 #include "flow.h"
 
@@ -17,6 +18,7 @@
 #include "cubecore.h"
 #include "app_net.h"
 #include "app_prov_web.h"
+#include "app_session.h"
 #include "ui_port_esp.h"
 
 static const char *TAG = "flow";
@@ -25,12 +27,12 @@ static esp_timer_handle_t s_boot_timer;
 static bool s_prov_window;      /* 配网窗口开着(或已请求开) */
 static bool s_page_override;    /* CLI 强制了页面, 自动流程不再改 */
 
-/* 自动流程下该显示哪一页: 配网窗口 > 联网中/没网 > 登录(M3 起换成主页) */
+/* 自动流程下该显示哪一页: 配网窗口 > 联网中/没网 > 没登录登录页 > 登录了主页 */
 static ui_page_t pick_page(void)
 {
     if (s_prov_window) return UI_PAGE_PROV;
     if (!app_net_is_up()) return UI_PAGE_NET;
-    return UI_PAGE_LOGIN;
+    return app_session_logged_in() ? UI_PAGE_HOME : UI_PAGE_LOGIN;
 }
 
 static void set_auto_page(void)
@@ -83,7 +85,7 @@ static void flow_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
         set_auto_page();                         /* 回到联网状态页 */
         break;
     case CUBE_EVT_LOGIN:
-        /* 登录状态变了: 重新挑一次页(M3 起在这里切主页 / 登录页) */
+        /* 登录状态变了: 重新挑一次页(登录了进主页, 退出登录回登录页) */
         set_auto_page();
         break;
     default:
@@ -131,6 +133,7 @@ esp_err_t flow_debug_page(const char *name)
     else if (strcmp(name, "prov") == 0)   page = UI_PAGE_PROV;
     else if (strcmp(name, "net") == 0)    page = UI_PAGE_NET;
     else if (strcmp(name, "login") == 0)  page = UI_PAGE_LOGIN;
+    else if (strcmp(name, "home") == 0)   page = UI_PAGE_HOME;
     else return ESP_ERR_INVALID_ARG;
     s_page_override = true;
     ui_port_set_page(page);

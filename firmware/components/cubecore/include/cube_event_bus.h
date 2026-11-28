@@ -39,7 +39,10 @@ typedef enum {
     CUBE_EVT_PROV,              /* 配网窗口状态, payload: cube_prov_evt_t(热点名/密码经 app_prov_web 取) */
     /* 登录态(M2, app_session 发) */
     CUBE_EVT_LOGIN,             /* 网易云登录状态, payload: cube_login_evt_t(二维码经 app_session_qr 取) */
-    /* 后续里程碑在此末尾追加: 播放器状态(M3)等 */
+    /* 歌单 / 播放(M3) */
+    CUBE_EVT_LIBRARY,           /* "我喜欢的音乐"歌单的载入状态, payload: cube_library_evt_t */
+    CUBE_EVT_PLAYER,            /* 播放器状态, payload: cube_player_evt_t */
+    /* 后续里程碑在此末尾追加 */
 } cube_evt_id_t;
 
 /* 登录状态(CUBE_EVT_LOGIN payload; DESIGN.md §5.2)。数值与 app_session 的 session_state_t
@@ -57,6 +60,47 @@ typedef enum {
     CUBE_LOGIN_BLOCKED,         /* 被网易云风控拒绝(要求人机验证 / 换登录方式), 设备无法完成; 等用户点刷新(M2, 末尾追加) */
     CUBE_LOGIN_COOKIE_BAD,      /* 扫码成功但拿到的 cookie 不算登录(刷新也不行); 等用户点刷新(M2, 末尾追加) */
 } cube_login_state_t;
+
+/* 歌单载入状态(CUBE_EVT_LIBRARY payload; app_ncm 发)。载入在后台任务里做: 找到歌单 → 全部歌曲 id
+ * → 分批取歌曲详情, 大歌单要几秒到几十秒。LOADING 期间每取到一批就发一次(count 是已到的首数,
+ * 这些歌已经可以显示 / 播放); READY 时 count 是全部 */
+typedef enum {
+    CUBE_LIB_NONE = 0,          /* 没有歌单(没登录, 或还没开始载入) */
+    CUBE_LIB_LOADING,           /* 正在载入 */
+    CUBE_LIB_READY,             /* 载入完成, 可以显示了 */
+    CUBE_LIB_EMPTY,             /* "喜欢的音乐"里一首歌都没有 */
+    CUBE_LIB_ERROR,             /* 载入失败(网络 / 接口 / 登录态) —— 稍后自动重试 */
+} cube_lib_state_t;
+
+typedef struct {
+    uint8_t  state;             /* cube_lib_state_t */
+    uint32_t count;             /* 已经可以用的歌曲数(LOADING 时是进度, READY 时是全部) */
+    uint32_t total;             /* 歌单里的歌曲数 */
+} cube_library_evt_t;
+
+/* 播放器状态(CUBE_EVT_PLAYER payload; app_player 发) */
+typedef enum {
+    CUBE_PLAYER_IDLE = 0,       /* 没在播 */
+    CUBE_PLAYER_LOADING,        /* 正在取地址 / 连接 / 攒缓冲 */
+    CUBE_PLAYER_PLAYING,
+    CUBE_PLAYER_PAUSED,
+} cube_player_state_t;
+
+/* 给用户的提示(DESIGN.md §3.3 的 toast): 为什么跳了一首 / 为什么停了 */
+typedef enum {
+    CUBE_PLAYER_TOAST_NONE = 0,
+    CUBE_PLAYER_TOAST_SKIP,     /* "该歌曲暂时无法播放, 已跳过" */
+    CUBE_PLAYER_TOAST_NET,      /* "网络未连接" */
+    CUBE_PLAYER_TOAST_ALL_SKIP, /* 连着跳了太多首都播不了, 停下来了 */
+    CUBE_PLAYER_TOAST_TRIAL,    /* "这首歌只能试听片段"(账号没有整首的权限, 服务器只给几十秒) */
+} cube_player_toast_t;
+
+typedef struct {
+    uint8_t  state;             /* cube_player_state_t */
+    uint8_t  toast;             /* cube_player_toast_t(只在这一次状态变化时要提示时非 0) */
+    int32_t  index;             /* 当前这首歌在歌单里的序号; -1 = 没有 */
+    uint32_t duration_ms;       /* 当前这首歌的时长(来自歌曲详情; 0 = 不知道) */
+} cube_player_evt_t;
 
 typedef struct {
     uint8_t  state;             /* cube_login_state_t */

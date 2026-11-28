@@ -190,8 +190,13 @@ esp-cube 的如实补记（2026-11-28）：从原厂固件读出序列**之后**
 
 `firmware/components/app_ui/ui/ui_font_cjk18.c` 由 `tools/gen_lv_font.py` 用系统字体
 **Noto Sans CJK SC Regular**（Debian 包 `fonts-noto-cjk`，
-`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2`）渲染生成：全 GB2312 + ASCII + 常用
-符号，18px A8，6886 字符，位图 2093KB。字体许可是 **SIL Open Font License 1.1**。
+`/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#2`）渲染生成，18px A8。字体许可是
+**SIL Open Font License 1.1**。
+
+- esp-cube 时期的范围（到 2026-11-28 M2）：全 GB2312 汉字区 + ASCII + 常用符号，6886 字符，位图 2093KB。
+- **2026-11-28（M3）扩大**：加上 GB2312 第 1 区（符号）、第 2 区（数码）、第 4 / 5 区（平 / 片假名）、第 6 区（希腊）、
+  第 7 区（西里尔），外加 `ー・〜°`、半角假名（U+FF61 ~ U+FF9F）和 `♪♫♬♩♥♡▶◀‖`。现在 7391 字符，位图 2181KB。
+  字体和脚本没变，只是字符范围变大（脚本默认开，`--no-extra-rows` 回到原来的范围）。
 
 - 位图字库文件里原先没有写字体出处（esp-cube 的遗留待办）。**esp-pod 已补**：
   - 字库 `.c` 文件头加了"由 Noto Sans CJK（SIL Open Font License 1.1）渲染生成"的声明；
@@ -201,7 +206,10 @@ esp-cube 的如实补记（2026-11-28）：从原厂固件读出序列**之后**
   以同一字体重新生成 18px 全量字库，与仓库里的文件**逐字节一致**（从 `#include "lvgl.h"` 起
   比对）—— 证明它确实由该脚本 + Noto Sans CJK SC 生成，且工具的额外符号表扩充不影响 18px
   全量字库的输出。
-- 以后要生成 24px 常用字子集（DESIGN.md §3.1）时，仍用 Noto Sans CJK；**换别的字体前先核实
+- **扩大范围的核实记录（2026-11-28，M3）**：先用脚本原样重新生成，与仓库里的版本逐字节一致（忽略注释）；扩大范围后
+  用脚本逐个码位比对 —— **原有 6886 个字形的位图和度量零改动**，新增 505 个；新增的符号先用 Pillow 逐个核对在
+  Noto Sans CJK 里**真有字形**（`⏸ ⏭ ▮ ▯ ❤` 在这个字体里是空框，没有收）。
+- 以后要生成 24px 常用字子集（DESIGN.md §3.1）或 14px 中文字库时，仍用 Noto Sans CJK；**换别的字体前先核实
   其许可允许嵌入与再分发**。
 
 ## 9. 以后引入第三方内容时的规矩（从用户指令与 DESIGN.md §7.7-7.8 带来）

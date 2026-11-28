@@ -25,11 +25,12 @@ typedef struct {
     void (*touch)(bool pressed, int x, int y);    /* 可为 NULL */
 } ui_page_ops_t;
 
-/* 四个页面(app_ui 的 ui_page_*.c); 顺序与 ui_page_t 一致 */
+/* 页面(app_ui 的 ui_page_*.c); 顺序与 ui_page_t 一致 */
 extern const ui_page_ops_t ui_page_touch_test;
 extern const ui_page_ops_t ui_page_prov;
 extern const ui_page_ops_t ui_page_net;
 extern const ui_page_ops_t ui_page_login;
+extern const ui_page_ops_t ui_page_home;        /* M3: 主页 */
 
 /* ---- 共用的小工具(ui_pages.c) ---- */
 
@@ -55,6 +56,8 @@ void ui_util_set_hidden_if_changed(lv_obj_t *o, bool *cache, bool hidden);
 
 /* 画二维码: 见 ui_qr_draw.h(纯 C, 不依赖 LVGL, 单独成文件便于宿主测试) */
 #include "ui_qr_draw.h"
+/* 播放器小图标(同样是纯像素) */
+#include "ui_icons.h"
 /* 胶囊按钮(DESIGN.md §3.1: 网易云红底、圆角 = 胶囊、白字)。clicked 在 LVGL 任务里被调 */
 lv_obj_t *ui_util_button(lv_obj_t *parent, const char *text, int32_t w, int32_t h,
                          lv_event_cb_t clicked, void *user_data);
