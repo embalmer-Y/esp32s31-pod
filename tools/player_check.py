@@ -35,8 +35,9 @@ EVENTS = {
     "rec_auto":  r"player: fade: .*自动录音",
     "gapless":   r"player: gapless: 接上",
     "song_done": r"player: song done",
+    "switch":    r"player: switch:",          # 手动切歌的淡出(暂停 / 停止没有这一行)
 }
-ECHO = re.compile(r"player: (state|play #|fade|prefetch|gapless|song done|cdn|stream|resume|url)|membudget|Guru|panic|underrun|starved")
+ECHO = re.compile(r"player: (state|play #|fade|prefetch|gapless|song done|switch|cdn|stream|resume|url)|membudget|Guru|panic|underrun|starved")
 COUNT = {"gapless", "loading"}
 
 
@@ -61,6 +62,7 @@ class Session:
 
     def line(self, s, echo=True):
         self.log.write(s + "\n")
+        self.log.flush()
         for key, pat in EVENTS.items():
             if re.search(pat, s):
                 self.at.setdefault(key, time.time())
@@ -236,7 +238,9 @@ def mode_switch(song, prefix, sw_cmd):
     s.wait_until(tp + 27.8)
     s.grab(prefix + "_sw.wav")
     loads = s.n.get("loading", 0) - n_load
-    print(f"切歌命令之后 state: loading 出现了 {loads} 次; 现在: {'播放中' if s.at.get('playing', 0) > s.at.get('idle', 0) or loads else '?'}")
+    last = max((t, k) for k, t in s.at.items() if k in ("playing", "paused", "idle"))[1]
+    print(f"切歌命令之后 state: loading 出现了 {loads} 次; 现在的状态: {last}; "
+          f"{'淡出了(switch 行)' if 'switch' in s.at else '没有淡出(立即停)'}")
     return finish(s, prefix, ("play",))
 
 

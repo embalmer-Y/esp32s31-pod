@@ -147,9 +147,7 @@ void player_fade_in_begin(player_fade_in_t *f, uint64_t now_frame, uint64_t len_
 /* 第 frame 帧的增益(Q15); 没开 = 32767 */
 int32_t player_fade_in_gain(const player_fade_in_t *f, uint64_t frame);
 
-/* 把一段 PCM(立体声交错, frames 帧)的增益从 g_from 线性变到 g_to(Q15): 第 0 帧是 g_from, 这一帧之后
- * (下一帧的开头)才是 g_to, 所以前后两帧首尾相接、没有台阶。两头都不衰减就一个样本不动 */
-void player_apply_gain(int16_t *pcm, size_t frames, int32_t g_from_q15, int32_t g_to_q15);
+/* 给 PCM 乘斜坡增益在 cubecore 的 cube_pcm_ramp_gain(cube_pcm.h; 混音器的"淡出后停掉"用的也是它) */
 
 #ifdef __cplusplus
 }

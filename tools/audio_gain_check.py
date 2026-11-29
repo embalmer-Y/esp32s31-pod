@@ -50,8 +50,13 @@ def resample_linear(ref, rate):
     return out
 
 
-def align(dev, ref, t_from, t_len, step0=48):
-    """用 dev[t_from : t_from+t_len] 当模板, 在 ref 里找互相关最大的位置。返回 (相关系数, 偏移: 参考帧号 = 设备帧号 + 偏移)"""
+def align(dev, ref, t_from, t_len, span=None, step0=48):
+    """在 dev[t_from : t_from+span] 里挑能量最大的 t_len 帧当模板(安静段里两次录音只剩互不相关的噪声, 对不准),
+    到 ref 里找互相关最大的位置。span 省略 = 就用 dev[t_from : t_from+t_len]。返回 (相关系数, 偏移: 参考帧号 = 设备帧号 + 偏移)"""
+    if span is not None and span > t_len:
+        seg = dev[t_from:t_from + span]
+        e = np.convolve(seg ** 2, np.ones(t_len) / t_len, mode="valid")   # 每个起点的 t_len 帧能量
+        t_from = t_from + int(np.argmax(e))
     tpl = dev[t_from:t_from + t_len]
     best = (-1.0, 0)
     for k in range(0, len(ref) - t_len, step0):
@@ -158,7 +163,7 @@ def fadeout(dev_path, ref_path):
     dev, rate = load(dev_path)
     ref, rr = load(ref_path)
     ref = resample_linear(ref, rr)
-    c, off = align(dev, ref, 0, int(0.4 * 48000))
+    c, off = align(dev, ref, 0, int(0.4 * 48000), int(2.0 * 48000))
     print(f"淡出录音 {len(dev) / 48000:.2f} 秒, 参考录音 {len(ref) / 48000:.2f} 秒; 对齐: 相关系数 {c:.4f}, "
           f"参考帧号 = 淡出录音帧号 + {off}(= 参考里第 {off / 48000:.3f} 秒)")
     if c < 0.9:
@@ -187,25 +192,25 @@ def switch(dev_path, ref_path):
     dev, rate = load(dev_path)
     ref, rr = load(ref_path)
     ref = resample_linear(ref, rr)
-    c, off = align(dev, ref, 0, int(1.0 * 48000))
-    print(f"切歌录音 {len(dev) / 48000:.2f} 秒, 参考录音 {len(ref) / 48000:.2f} 秒; 对齐(用切歌前 1 秒): 相关系数 {c:.4f}")
+    c, off = align(dev, ref, 0, int(0.5 * 48000), int(1.8 * 48000))
+    print(f"切歌录音 {len(dev) / 48000:.2f} 秒, 参考录音 {len(ref) / 48000:.2f} 秒; 对齐(用切歌前能量最大的半秒): 相关系数 {c:.4f}")
     if c < 0.9:
         print("!! 对齐不可靠, 下面的数不能用")
         return 2
     W = 480                                      # 10 ms
     rows = gains(dev, ref, off, W)
     show("增益(切歌命令前后, 每 10 毫秒; 从第一次低于 0.98 的前 0.2 秒起):", [])
-    first = next((i for i, (t, g, _) in enumerate(rows) if g is not None and g < 0.97), None)
-    if first is None:
+    first_i = next((i for i, (t, g, _) in enumerate(rows) if g is not None and g < 0.97), None)
+    if first_i is None:
         print("没有看到淡出: 整段增益都接近 1")
         return 1
-    seg = rows[max(0, first - 20):first + 40]
+    seg = rows[max(0, first_i - 20):first_i + 40]
     print("  " + " ".join(f"{t:.3f}:{g:+.3f}" if g is not None else f"{t:.3f}: --" for t, g, _ in seg))
-    base = np.median([g for g in (g for _, g, _ in rows[:max(1, first - 20)] if g is not None)] or [1.0])
+    base = np.median([g for g in (g for _, g, _ in rows[:max(1, first_i - 20)] if g is not None)] or [1.0])
     f = fit_line(rows[max(0, first_i - 10):first_i + 60], 0.03, 0.97, base)
     print("切歌淡出: " + (f or "能比的点太少"))
     z = (dev == 0)
-    i0 = int(rows[first][0] * 48000)
+    i0 = int(rows[first_i][0] * 48000)
     j = i0
     while j < len(z) and not z[j]:
         j += 1
@@ -242,7 +247,7 @@ def resume(dev_path, ref_path):
     sil = runs[0]
     res = sil[2]
     print(f"续播录音 {len(dev) / 48000:.2f} 秒; 最长的静音段 {sil[0] / 48000:.2f} 秒(暂停期间, 在 {sil[1] / 48000:.2f} ~ {res / 48000:.2f} 秒)")
-    c, off = align(dev, ref, res + 48000, 24000)   # 用续播 1 ~ 1.5 秒处对齐
+    c, off = align(dev, ref, res + 24000, 24000, res + 96000)   # 用续播后前 2 秒里能量最大的半秒对齐
     print(f"对齐: 相关系数 {c:.4f}")
     if c < 0.9:
         print("!! 对齐不可靠, 下面的数不能用")

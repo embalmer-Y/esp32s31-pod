@@ -3,6 +3,7 @@
 #
 # 搬自 esp-cube tools/host_tests.sh, 只保留 esp-pod 搬进来的纯 C 模块:
 #   RTC 日历编解码 / 板级按键消抖判定 / 信任区+EPSCV2 容器 / 凭据存储
+#   外加 esp-pod 自己的纯逻辑: PCM 增益斜坡 / 配网判定 / 响应解析 / 登录判定 / 播放器判定
 # 外加两个静态检查: 分层依赖、内存预算 map(需先构建)。
 #
 # 用法: tools/host_tests.sh
@@ -63,6 +64,10 @@ run test_session_logic /tmp/esp-pod-test_session_logic -I "$C/app_session" -I "$
 echo "== 播放器小图标( app_ui/ui_icons.c, 纯像素 ) =="
 run test_icons /tmp/esp-pod-test_icons -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_icons.c" "$C/app_ui/ui/ui_icons.c"
+
+echo "== PCM 增益斜坡( cubecore/cube_pcm.c ) =="
+run test_cube_pcm /tmp/esp-pod-test_cube_pcm -I "$C/cubecore/include" \
+    "$C/cubecore/test/test_cube_pcm.c" "$C/cubecore/cube_pcm.c"
 
 echo "== 播放器判定逻辑( app_player/player_logic.c ) =="
 run test_player_logic /tmp/esp-pod-test_player_logic -I "$C/app_player/include" -I "$C/app_ncm/include" \

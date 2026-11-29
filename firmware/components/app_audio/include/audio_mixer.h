@@ -63,6 +63,12 @@ size_t audio_mixer_source_buffered(audio_source_handle_t src);
  * 水位才恢复)。断粮一次 = 一次可闻的卡顿; 2026-11-28 用户听出"杂音"后加的计数 */
 uint32_t audio_mixer_source_underruns(audio_source_handle_t src);
 
+/* 让一个正在出声的音源在 ms 毫秒内线性淡出到 0, 然后自动停掉(等于到点替调用方调了一次
+ * audio_mixer_set_source_active(src, false): 清掉里面剩的 PCM)。用在手动切歌: 正在响的那段音频
+ * 已经在混音器里了, 播放器改不了它, 只能由混音器边播边乘斜坡 —— 硬切会咔哒
+ * (2026-11-29, 用户试听后要求)。没在出声的音源不受影响; 调用方等够 ms 毫秒之后再动它 */
+void audio_mixer_source_fade_out(audio_source_handle_t src, int ms);
+
 /* ============ 排障: 把混音器的输出录下来(2026-11-28) ============
  * 录的是加了总音量之后、送进 I2S 之前的数字样本(立体声 int16 交错)。传回电脑上既能分析
  * (断粮 / 毛刺 / 底噪), 也能存成 WAV 直接听 —— 分清"杂音"是数字流里就有的, 还是 I2S / DAC /

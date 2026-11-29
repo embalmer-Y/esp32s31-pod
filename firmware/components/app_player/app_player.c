@@ -77,6 +77,7 @@ static const char *TAG = "player";
 #define PL_NEXT_LEAD_MS      5000
 #define PL_FADE_MS           3000
 #define PL_FADEIN_MS         300                  /* 每首歌出声时淡入这么久 */
+#define PL_SWITCH_FADE_MS    150                  /* 手动切歌: 正在响的声音由混音器淡出去再停(用户试听后要求, 2026-11-29); 暂停 / 停止仍是立即停 */
 #define PL_FADEIN_FRAMES     ((uint64_t)CONFIG_ESP_POD_MIXER_RATE / 1000 * PL_FADEIN_MS)
 #define PL_FADE_TAIL_FRAMES  ((uint64_t)CONFIG_ESP_POD_MIXER_RATE / 1000 * 20)   /* 最后一帧收尾的斜坡 */
 #define PL_FADE_FLOOR_Q15    655                  /* 淡出下限 2%(约 -34 dB): 数据没收完、结尾还没确定时留一点 */
@@ -242,6 +243,18 @@ static void source_off(void)
 {
     audio_mixer_set_source_active(s_src, false);   /* 顺手清掉里面剩的 PCM */
     s_snap.active = false;
+}
+
+/* 手动切歌(点歌 / 下一首 / 上一首)时要关掉正在响的音源: 正在响的那段音频已经在混音器里了, 让混音器
+ * 把它淡出去再停(硬切会咔哒), 等够时间再走; 没在出声(暂停中、还没攒够预填充)就直接关 */
+static void source_off_faded(void)
+{
+    if (s_snap.active) {
+        ESP_LOGI(TAG, "switch: %d 毫秒淡出后换歌", PL_SWITCH_FADE_MS);
+        audio_mixer_source_fade_out(s_src, PL_SWITCH_FADE_MS);
+        vTaskDelay(pdMS_TO_TICKS(PL_SWITCH_FADE_MS + 30));
+    }
+    source_off();
 }
 
 
@@ -526,10 +539,10 @@ static bool decode_one(size_t *consumed, bool last)
                                     player_frame_remain_ms(s_st.song_end_frame, frames_before + n, (uint32_t)PL_RATE),
                                     PL_FADE_MS, floor);
     }
-    player_apply_gain(s_st.rs_out, n, (in0 * out0) >> 15, (in1 * out1) >> 15);
+    cube_pcm_ramp_gain(s_st.rs_out, n, (in0 * out0) >> 15, (in1 * out1) >> 15);
     if (last && n > 0) {
         size_t tail = (n < PL_FADE_TAIL_FRAMES) ? n : (size_t)PL_FADE_TAIL_FRAMES;
-        player_apply_gain(s_st.rs_out + (n - tail) * 2, tail, (in1 * out1) >> 15, 0);
+        cube_pcm_ramp_gain(s_st.rs_out + (n - tail) * 2, tail, (in1 * out1) >> 15, 0);
     }
 
     player_anchors_push(&s_st.an, frames_before, pos_before);
@@ -1223,7 +1236,8 @@ static int play_stream(pl_act_t *act, int32_t *next_index)
             source_off();
             return (*act == PLACT_NONE) ? 0 : 1;
         case PLR_ACTED:
-            source_off();
+            if (*act == PLACT_SWITCH) source_off_faded();   /* 换歌: 淡出去; 停止: 立即停 */
+            else source_off();
             return 1;
         case PLR_PAUSED:
             *act = do_pause(next_index);

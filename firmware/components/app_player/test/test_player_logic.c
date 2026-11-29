@@ -15,7 +15,7 @@
  * 地址过期判定(含边界、没给有效期)、续播定位点(空、各处查询、环形覆盖后的行为)、已播帧数、
  * Range 请求头; 2026-11-29 加: 还剩多久怎么估(按字节折算 / 标签修正 / 按歌曲时长 / 算不出来 / 大数)、
  * 提前量的边界、预取时播不了怎么往后找(循环 / 上限 / 只有一首)、结尾淡出(线性 / 只降不升 / 下限)、
- * 起播淡入、给一段 PCM 乘斜坡增益(恒定 / 0→1 / 1→0 / 不衰减时逐样本不动)。
+ * 起播淡入、结尾帧号。(给 PCM 乘斜坡增益的测试在 cubecore/test/test_cube_pcm.c。)
  */
 #include <stdio.h>
 #include <string.h>
@@ -340,43 +340,6 @@ static void test_fade_in(void)
     CHECK(!fi.on && player_fade_in_gain(&fi, 1000) == 32767, "长度为 0: 等于没开");
 }
 
-static void test_apply_gain(void)
-{
-    int16_t pcm[8] = { 10000, -10000, 32767, -32768, 1, -1, 20000, -20000 };
-    int16_t keep[8];
-    memcpy(keep, pcm, sizeof(pcm));
-
-    player_apply_gain(pcm, 4, 32767, 32767);
-    CHECK(memcmp(pcm, keep, sizeof(pcm)) == 0, "两头都不衰减: 一个样本不动");
-    player_apply_gain(pcm, 4, 40000, 40000);
-    CHECK(memcmp(pcm, keep, sizeof(pcm)) == 0, "增益超过 1(防御): 也当不衰减");
-    player_apply_gain(NULL, 4, 0, 0);
-    player_apply_gain(pcm, 0, 0, 0);
-
-    player_apply_gain(pcm, 4, 16384, 16384);
-    CHECK(pcm[0] == 5000 && pcm[1] == -5000, "恒定一半: 样本减半");
-    CHECK(pcm[2] == 16383 && pcm[3] == -16384, "恒定一半: 满幅样本(负的向负方向取整)");
-    CHECK(pcm[4] == 0 && pcm[5] == -1 && pcm[6] == 10000 && pcm[7] == -10000,
-          "恒定一半: 其余样本(−1 的一半向负取整成 −1, 只有 1 LSB)");
-
-    memcpy(pcm, keep, sizeof(pcm));
-    int16_t big[200];
-    for (int i = 0; i < 200; i++) big[i] = 32767;
-    player_apply_gain(big, 100, 0, 32767);
-    CHECK(big[0] == 0 && big[1] == 0, "斜坡 0 → 1: 第 0 帧是 0");
-    CHECK(big[198] > 32000 && big[198] < 32767, "斜坡: 最后一帧接近但不等于满幅");
-    {
-        _Bool mono = 1;
-        for (int i = 0; i < 99; i++) mono = mono && big[2 * i] <= big[2 * i + 2];
-        CHECK(mono, "斜坡: 逐帧不减");
-    }
-
-    for (int i = 0; i < 8; i++) pcm[i] = 20000;
-    player_apply_gain(pcm, 4, 32767, 0);
-    CHECK(pcm[0] == 20000, "斜坡 1 → 0: 第 0 帧不衰减");
-    CHECK(pcm[6] > 0 && pcm[6] < 6000, "斜坡 1 → 0: 最后一帧还剩一点(下一帧才是 0)");
-}
-
 int main(void)
 {
     int n = 0;
@@ -394,7 +357,6 @@ int main(void)
     printf("  结尾淡出 / 起播淡入 / 乘增益\n"); test_fade_out(); n++;
     test_end_frame();
     test_fade_in();
-    test_apply_gain();
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;
