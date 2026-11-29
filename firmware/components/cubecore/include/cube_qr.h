@@ -1,7 +1,7 @@
 /*
  * cube_qr.h —— 文本 → 二维码 → 界面约定的模块位图(L0; 全层可用)
  *
- * 配网页的地址码(app_prov_web → main/ui_port_esp.c)和登录码(app_session)都要把
+ * 配网页的地址码(app_prov_web → main/ui_port_model.c)和登录码(app_session)都要把
  * qrcodegen 的结果变成同一种位图交给屏幕, 这段打包只写在这里一处。
  */
 #pragma once

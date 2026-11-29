@@ -130,7 +130,7 @@ typedef struct {
  * act: 0=短按(按下后未到长按阈值即松开), 1=长按(按住达到阈值时发一次, 松开不再补发短按)。
  * 产品语义(DESIGN.md §2): 电源键短按 = 音量 +5%; 底部按键短按 = 音量 −5%, 长按 = 亮屏/熄屏;
  * 电源键长按 = 关机(由 PMIC 硬件执行, 固件收到通知时保存设置)。
- * 语义只在 main/keys.c 实现一处, 本层只传递。 */
+ * 语义只在 main/shell.c 实现一处, 本层只传递。 */
 typedef struct {
     uint8_t key;             /* cube_key_id_t */
     uint8_t act;             /* cube_key_act_t */

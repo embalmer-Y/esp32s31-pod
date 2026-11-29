@@ -2,7 +2,7 @@
  * ui_model.h —— UI 数据模型契约(L4 页面 ↔ 设备后端 L5)
  *
  * 约定(沿袭 esp-cube 的做法, DESIGN.md §7.4 "UI 只依赖一份数据模型"):
- *   - ui_model() 返回只读快照; 【单写者】是设备后端(main/ui_port_esp.c): 订阅事件总线
+ *   - ui_model() 返回只读快照; 【单写者】是设备后端(main/ui_port_*.c): 订阅事件总线
  *     更新它。页面不直接订阅任何东西, 在 LVGL 定时器里轮询快照。
  *   - 页面代码只 include 本头(不 include 任何 L1-L3 固件头), 平台无关。
  *   - int/bool/枚举字段按原子读写使用; 【字符串与位图指针】的写入必须与 LVGL 任务互斥

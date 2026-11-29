@@ -1,5 +1,5 @@
 # app_ui [L4 表现]: LVGL 页面(只依赖 ui_model.h 契约与 LVGL, DESIGN.md §4.1)
-# ui/ 子树平台无关; 设备后端在 main/ui_port_esp.c(L5), 显示句柄由 main 注入。
+# ui/ 子树平台无关; 设备后端在 main/ui_port_*.c(L5), 显示句柄由 main 注入。
 # 字库只带 18px 一张(全 GB2312 汉字区 + 假名 / 西里尔 / 符号 + ASCII, 位图约 2.2MB rodata)。
 # 页面: ui_pages.c = 页面管理器 + 共用工具(胶囊按钮…); ui_page_*.c = 各页面
 # (触摸测试 / 配网 / 联网状态 / 登录 / 主页); ui_qr_draw.c = 二维码位图 → 画布像素,

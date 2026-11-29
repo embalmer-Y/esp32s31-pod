@@ -10,8 +10,8 @@
  *   2. drv_board(I2C0 系统总线 + PMIC/RTC) → app_board(开机时间兜底 + 按键/电源监测);
  *   3. 音频链路: drv_audio → mixer(混音任务 = 节拍源)→ 耳机放行;
  *   4. 网络(WiFi 栈先于显示: 它初始化时要大块连续内部 RAM, 放在显示后面启动会内存
- *      余量临界 —— esp-cube 2026-11-10 实机教训) → ui_model 后端 → 启动流程
- *      (没有凭据就在这里开配网窗口, 见 flow.c);
+ *      余量临界 —— esp-cube 2026-11-10 实机教训) → ui_model 后端 → 应用控制器
+ *      (没有凭据就在这里开配网窗口, 见 shell.c);
  *   5. 显示 → LVGL → 亮度 → 触摸(独立失败域: 屏幕异常不阻断音频; 没有屏幕时流程照常运行);
  *   6. SD 开机即挂(后台任务, 不阻塞上面的流程);
  *   7. CLI(排障通道, 创建失败只降级)。
@@ -49,10 +49,9 @@
 
 #include "cli.h"
 #include "mem_budget.h"
-#include "ui_port_esp.h"           /* ui_model.h 设备后端(本目录) */
-#include "flow.h"                 /* 启动流程: 哪一页、何时开配网窗口(本目录) */
+#include "ui_port_esp.h"           /* ui_model.h 设备后端(本目录: 模型 / 控制 / 显示 / 触摸四个文件) */
+#include "shell.h"                /* 应用控制器: 显示哪一页、按键语义(本目录) */
 #include "app_settings.h"          /* 音量 / 亮度的保存(L2 组件) */
-#include "keys.h"                 /* 按键的产品语义(本目录) */
 
 static const char *TAG = "main";
 
@@ -159,22 +158,20 @@ void app_main(void)
     } else {
         ESP_LOGW(TAG, "wifi degraded: %s", esp_err_to_name(nerr));
     }
-    /* 屏幕数据模型的后端(与显示是否成功无关: 流程和事件都要往里写), 然后启动流程 */
+    /* 屏幕数据模型的后端(与显示是否成功无关: 流程和事件都要往里写) */
     ESP_ERROR_CHECK(ui_port_init());
-    /* 按键语义(DESIGN.md §2): 订阅按键事件 → 调音量 / 熄屏亮屏 / 关机前保存。必须在 ui_port 之后 */
-    esp_err_t kerr = keys_start();
-    if (kerr != ESP_OK) {
-        ESP_LOGW(TAG, "keys degraded: %s (buttons will do nothing)", esp_err_to_name(kerr));
-    }
     /* 登录态(DESIGN.md §5.2): 订阅在 ui_port 之后, 首发的一条状态才有人接。
      * 联网之后才开始动作, 没网时只是等 */
     esp_err_t serr = app_session_start();
     if (serr != ESP_OK) {
         ESP_LOGE(TAG, "session degraded: %s", esp_err_to_name(serr));
     }
-    esp_err_t ferr = flow_start();
-    if (ferr != ESP_OK) {
-        ESP_LOGE(TAG, "flow degraded: %s", esp_err_to_name(ferr));
+    /* 应用控制器(DESIGN.md §2): 订阅事件 → 显示哪一页、何时开配网窗口; 按键 → 调音量 / 熄屏亮屏 / 关机前保存。
+     * 必须在 ui_port 之后(语义落到数据模型和混音器上); 订阅在登录态之后, 它的首发状态有人接了 */
+    esp_err_t sherr = shell_start();
+    if (sherr != ESP_OK) {
+        ESP_LOGE(TAG, "shell degraded: %s (buttons will do nothing; pages will not change by themselves)",
+                 esp_err_to_name(sherr));
     }
     /* 歌单缓存 + 取地址服务(DESIGN.md §5.3): 登录成功后自己载入"喜欢的音乐"。
      * 登录态的来源接到 app_session 上; 任务栈在 PSRAM, 读 NVS 的事都由登录态任务代做 */

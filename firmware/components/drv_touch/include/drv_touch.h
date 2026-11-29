@@ -3,7 +3,7 @@
  *
  * I2C0 系统总线由 drv_board 创建并导出(drv_board_i2c_bus(); PMU/RTC 同线, CST820
  * 7 位地址 0x15); RST/INT 引脚与方向校准宏见 board_pins_s31_pod.h。
- * LVGL indev 由 L5(main/ui_port_esp.c)创建 —— 本层只提供触摸设备与采样读取。
+ * LVGL indev 由 L5(main/ui_port_touch.c)创建 —— 本层只提供触摸设备与采样读取。
  *
  * 验证状态(如实): esp-cube 首板上初始化通过("cst820 up", IC id 183); 触摸坐标、
  * 方向、手势【都没有人手验证过】。esp-pod 全靠触摸, M0 首板要用 CLI `tp` 与屏上

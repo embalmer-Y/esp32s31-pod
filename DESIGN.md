@@ -271,7 +271,7 @@ L0+ pod_events/      全机事件词汇表(纯头文件): 事件号 + 事件类�
 |---|---|---|---|
 | LVGL(esp_lvgl_port) | 16KB | 内部 RAM | 渲染、刷屏、触摸读数、UI 定时器 |
 | 混音器 audio_mixer | 6KB | 内部 RAM | 10ms 节拍往 I2S 写数据(实时); 让声音停下来时的 0.15 秒淡出也在这里做(§5.4) |
-| 板级监测 board(app_board) | 4KB | 内部 RAM | 20ms 节拍: 底部按键消抖、电源管理芯片的中断脚、电池轮询 → 事件; RTC 时间回写(2026-11-28 补登: §7.1 列为要搬的资源, 此表原先漏登)。按键事件在本任务的栈上同步派发, 按键的产品语义(`main/keys.c`: 调音量 / 熄屏亮屏 / 关机前保存)也在这段栈上执行 —— 2026-11-29 实测整条链用掉约 0.8KB, 余 3,284 字节 |
+| 板级监测 board(app_board) | 4KB | 内部 RAM | 20ms 节拍: 底部按键消抖、电源管理芯片的中断脚、电池轮询 → 事件; RTC 时间回写(2026-11-28 补登: §7.1 列为要搬的资源, 此表原先漏登)。按键事件在本任务的栈上同步派发, 按键的产品语义(`main/shell.c`: 调音量 / 熄屏亮屏 / 关机前保存)也在这段栈上执行 —— 2026-11-29 实测整条链用掉约 0.8KB, 余 3,284 字节 |
 | 播放器 player | **32KB** | PSRAM | HTTPS 读流 + MP3 解码 + 重采样。**2026-11-28 上板后更正(初值 16KB)**: minimp3 每解一帧都在调用任务的栈上放一个约 16KB 的工作区(`mp3dec_scratch_t`), 16KB 的栈第一次播放就只剩 540 字节; TLS 握手本身只用约 1.3KB。栈在 PSRAM, 加大不占内部 RAM |
 | 登录态 session(app_session) | 8KB | 内部 RAM | 二维码登录的执行、登录 cookie 经 credstore 落盘(M2)。**栈必须在内部 RAM: 它要写 NVS**(2026-11-28 更正: 初稿把"登录"列在 ncm 任务里, 但 ncm 的栈在 PSRAM, 闪存操作期间不能跑在 PSRAM 栈上, 所以拆出来单列)。板上实测(扫码登录全程): 用掉约 4.7KB, 余约 3.5KB |
 | 网易云服务 ncm | 12KB | PSRAM | 拉列表、取播放地址(同步阻塞的 HTTPS; M3 起用), 歌单数据的唯一主人。板上实测(2026-11-28): 用掉约 5.4KB, 余 6.9KB |
@@ -333,14 +333,15 @@ esp-pod/
 │   │   idf_component.yml —— 在 main/ 下(IDF v6.1.1 的组件管理器只认组件目录里的清单)
 │   ├── main/                    L5 装配层
 │   │   main.c                   初始化顺序与失败域(只有这个)
-│   │   shell.c  shell.h         应用控制器: 显示哪一页、按键语义、音量 / 亮度 / 熄屏的入口
+│   │   shell.c  shell.h         应用控制器: 显示哪一页(启动流程与页面路由)、按键语义(全机只有这一处解释按键)
 │   │   ui_port_model.c          事件 → 界面数据模型(单写者)、每秒节拍
 │   │   ui_port_ctl.c            ui_ctl_* 控制请求 → 转给各模块
 │   │   ui_port_display.c        熄屏 / 亮屏 / 亮度、统一的界面锁封装
 │   │   ui_port_touch.c          触摸输入设备 + 调试注入
-│   │   cli.c                    控制台内核 + 命令表(help 由表生成)
+│   │   cli.c                    控制台内核(行装配、任务、按命令表分发; help 由表生成)
 │   │   cli_xfer.c               数据块经 USB 送出(截屏 / 录音 / 抓取共用)
 │   │   cli_board.c  cli_net.c  cli_service.c  cli_capture.c    命令: 板级 / 网络与登录 / 歌单与播放 / 截屏与注入
+│   │   ui_port_internal.h  cli_internal.h   装配层自己的内部约定(不对外)
 │   │   display_debug.c  audio_test.c  sd_bench.c  mem_budget.c  Kconfig.projbuild  idf_component.yml
 │   └── components/
 │       ├── pod_events/          【新】全机事件词汇表(纯头文件)
@@ -630,11 +631,11 @@ esp-cube 仓库: `/home/emb/project/esp-cube`。"验证状态"指 2026-11-27/28 
 |---|---|---|---|---|
 | 引脚与板级常量 | `firmware/components/boardcfg/`(`board_pins_s31_pod.h`、`board_config.h`、`board_pins.h`) | 全部 GPIO 号、I2C 地址、内存大小等 | 已验证 | 只留 Pod 一块板, 删掉另两块板的头和分派逻辑 |
 | 电源 / RTC / IMU / 底部按键 | `firmware/components/drv_board/`(AXP2101、PCF85063、QMI8658、`rtc_time.c`) | I2C0 系统总线; 读电量、电压、充电状态、电源键事件; RTC 读写 | 读数全部正常(RTC 写入读回、IMU 配置读回一致) | 自写寄存器驱动, 许可干净。**PMIC 以只读为主**, 不要写电源轨和充电寄存器。IMU 本项目用不上, 可以裁掉 |
-| 板级监测服务 | `firmware/components/app_board/`(含纯 C 的 `board_logic.c` 和宿主测试) | 20ms 节拍: 按键消抖、电源键中断、电池轮询 → 事件 | 编译和宿主测试通过; 按键的**语义层**2026-11-29 用模拟事件在板上验过(`main/keys.c`); 同日**用户上手实测按键功能正常**(真按键、电源键中断这一段) | 判定规则是纯 C, 可继续在电脑上做单元测试 |
+| 板级监测服务 | `firmware/components/app_board/`(含纯 C 的 `board_logic.c` 和宿主测试) | 20ms 节拍: 按键消抖、电源键中断、电池轮询 → 事件 | 编译和宿主测试通过; 按键的**语义层**2026-11-29 用模拟事件在板上验过(`main/shell.c`); 同日**用户上手实测按键功能正常**(真按键、电源键中断这一段) | 判定规则是纯 C, 可继续在电脑上做单元测试 |
 | 显示 | `firmware/components/drv_display/drv_display_qspi.c` + 组件 esp_lcd_co5300 | CO5300 面板初始化、亮度、帧输出 | **用户目视已出画面**(彩条、启动动画正常) | ① 初始化表用"原厂顺序"那张(`BOARD_LCD_INIT_SEQ_STOCK=1`); ② esp-cube 最后验证的镜像带着"开机停 3 秒"的调试开关, **不带停顿的启动还没在 Pod 上验证过**, esp-pod 第一次上板要专门看这一点; ③ P4 的 DSI 后端和单线自检不要搬 |
 | 显示调试命令 | `firmware/main/display_debug.c` `.h` | CLI `disp`: 彩条 / 纯色 / 亮度 / 开关显示 / 原始面板命令 | 已验证, 排查屏幕问题时很有用 | 只在调试构建编译 |
 | 触摸 | `firmware/components/drv_touch/`(`drv_touch.c` + `esp_lcd_touch_cst820.c`, Apache-2.0) | CST820 驱动 | 初始化通过("cst820 up"); **触摸坐标、方向、手势都没有人手验证过** | esp-pod 全靠触摸, 这块要在第一个里程碑里优先验证 |
-| 触摸接入 LVGL | `firmware/main/ui_port_esp.c` 的 `ui_port_touch_start()` | 创建 LVGL 输入设备, 轮询读触摸点 | 代码可用(未实测) | 只抄这一段 |
+| 触摸接入 LVGL | `firmware/main/ui_port_touch.c` 的 `ui_port_touch_start()` | 创建 LVGL 输入设备, 轮询读触摸点 | 代码可用(未实测) | 只抄这一段 |
 | 声音 | `firmware/components/drv_audio/`(`drv_audio.c`、`cs43131.c` `.h`) | I2S1 播放 + I2C1 控制 DAC; 音量; 空闲自动下电 | 芯片应答、晶振就绪、下电状态机走通; **实际出声和爆音没有听过(要插耳机)** | `drv_audio.c` 里有两套后端, 只留 CS43131 这套 |
 
 ### 7.2 系统基础
@@ -650,7 +651,7 @@ esp-cube 仓库: `/home/emb/project/esp-cube`。"验证状态"指 2026-11-27/28 
 | 凭据加密存储 | `firmware/components/credstore/` + `firmware/components/app_storage/` 里的 `store_crypt.c`、`trust.c`、`crypt_port_mbedtls.c` | 凭据以加密容器存进 NVS | 代码可用, Pod 上未验证 | 用来存网易云 cookie |
 | SD 卡 | `firmware/components/app_storage/app_storage.c` | SDMMC 挂载 + FATFS + 读写接口 | 挂载和读写自检通过(写 1052 KB/s、读 1439 KB/s) | 现在是"WiFi 连上后才挂载", 要改成开机即挂 |
 | 校时 | `firmware/components/app_assist/app_assist.c` 里的校时和 RTC 桥 | SNTP 校时、开机采用 RTC 时间、校时后回写 RTC | 软复位路径已验证; 断电重启采用 RTC 未验证 | 同一个文件里还有提醒事项的业务, 只取校时部分 |
-| USB 控制台 | `firmware/main/cli.c`、`cli.h`、`main.c`(初始化顺序) | 命令行、内存检查点日志、启动顺序 | 已验证 | CLI 命令按需删减; `main.c` 里"显示命令必须持 LVGL 锁"的写法要保留 |
+| USB 控制台 | `firmware/main/cli.c`、`cli.h`、`main.c`(初始化顺序)。2026-11-29 起控制台按领域分文件、命令登记在命令表上(§4.5) | 命令行、内存检查点日志、启动顺序 | 已验证 | CLI 命令按需删减; `main.c` 里"显示命令必须持 LVGL 锁"的写法要保留 |
 | SD 自检 | `firmware/main/sd_bench.c` | CLI `sdtest`: SD 读写校验 | 已验证 | 可选 |
 
 ### 7.3 音频与网易云

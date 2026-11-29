@@ -15,7 +15,7 @@
  * "时间是否可信"的状态只在本组件(app_board_time_synced)。
  *
  * 不在本层: 按键的产品语义(DESIGN.md §2: 电源键短按 = 音量 +, 底部按键短按 = 音量 −、
- * 长按 = 亮灭屏, 电源键长按 = 保存设置)—— 只在 main/keys.c 实现一处, 订阅 CUBE_EVT_KEY。
+ * 长按 = 亮灭屏, 电源键长按 = 保存设置)—— 只在 main/shell.c 实现一处, 订阅 CUBE_EVT_KEY。
  */
 #pragma once
 

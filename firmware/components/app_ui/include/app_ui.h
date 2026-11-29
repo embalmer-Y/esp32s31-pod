@@ -38,7 +38,7 @@ typedef struct {
 esp_err_t app_ui_start(const app_ui_boot_cfg_t *cfg);
 
 /* ---- 触摸坐标上报(锁内): 由设备的触摸轮询每拍调用。
- * esp-pod 的 LVGL 输入设备由装配层创建(main/ui_port_esp.c), 页面要跟随手指,
+ * esp-pod 的 LVGL 输入设备由装配层创建(main/ui_port_touch.c), 页面要跟随手指,
  * 所以把坐标同时喂给页面层。pressed=false 时 x/y 被忽略。 ---- */
 void app_ui_touch(bool pressed, int x, int y);
 
