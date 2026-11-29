@@ -841,6 +841,11 @@ static void cmd_play(char *arg)
         app_player_debug(APP_PLAYER_DEBUG_FADE_REC, on ? 1 : 0);
         printf("  play rec %s: %s\n", on ? "on" : "off",
                on ? "每次淡出开始时自动录 10 秒(录完用 rec get 取回)" : "关了");
+    } else if (strcmp(arg, "grab on") == 0 || strcmp(arg, "grab off") == 0) {
+        int on = (arg[5] == 'o' && arg[6] == 'n');
+        app_player_debug(APP_PLAYER_DEBUG_GRAB, on ? 1 : 0);
+        printf("  play grab %s: %s\n", on ? "on" : "off",
+               on ? "之后每一首开始下载时留下开头的 96KB(用 pgrab 取回; 不用的时候不占内存)" : "关了");
     } else {
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
@@ -1088,7 +1093,7 @@ static void cmd_pgrab(void)
     const uint8_t *data = app_player_grab_data();
     size_t len = app_player_grab_len();
     if (data == NULL || len == 0) {
-        printf("  pgrab: 还没有数据(先播一首)\n");
+        printf("  pgrab: 还没有数据(先 `play grab on`, 再播一首)\n");
         return;
     }
     esp_log_level_t old_level = esp_log_level_get("*");
@@ -1183,10 +1188,11 @@ static void handle_line(char *line)
                "  ncm url <序号>  取这一首的播放地址(只打印结论, 不打印地址) | ncm speed <序号>  读前 256KB 测播放流速度\n"
                "  play            播放器状态 | play <序号> 从这一首开始播 | play pause(暂停 / 续播) / next / prev / stop | drop 模拟断线\n"
                "                  | play predict on|off(off = 不预取、不做长淡出) | play rec on|off(淡出时自动录 10 秒)\n"
+               "                  | play grab on|off(打开排障抓取: 每首开头留 96KB, 用 pgrab 取)\n"
                "  shot           截屏: 当前画面按 base64 送出(电脑上 tools/s31pod_console.py shot <文件.bmp>)\n"
 "  utree          当前页面的控件树(类名 / 坐标 / 大小 / 是否隐藏): 画面上少了东西时先看它\n"
                "  rec [秒]       开始录混音器的输出(1~10 秒, 立刻返回) | rec get 录好后取回 WAV(电脑上 tools/s31pod_console.py rec <文件.wav>)\n"
-               "  pgrab          把这一首先收到的 96KB 压缩数据送出(电脑上复现解码问题用: grab 子命令)\n"
+               "  pgrab          把一首歌开头收到的 96KB 压缩数据送出(电脑上复现解码问题用: 先 play grab on 再播: grab 子命令)\n"
                "  tap <x> <y>    注入一次点按 | drag <x0> <y0> <x1> <y1> [毫秒] 注入一次拖动(没有手指也能调界面)\n"
                "  reboot         软复位\n");
     } else if (strcmp(line, "mem") == 0) {

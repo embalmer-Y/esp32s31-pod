@@ -2,8 +2,9 @@
  * player_logic.h —— 播放器的判定逻辑(纯 C, 宿主可测; test/ 有回归)
  *
  * 这里不做任何 I/O: 取到的地址能不能播、下一首 / 上一首是哪首、连着跳过到几次该停、
- * 失败后等多久、暂停 / 续播时从文件的哪个字节接着来。发请求、连 CDN、解码、推混音器
- * 的代码在 app_player.c。
+ * 失败后等多久、暂停 / 续播时从文件的哪个字节接着来、还剩多久、淡入淡出的增益、
+ * MP3 帧有多长 / 一帧到齐了没有 / 这一首解完了没有(2026-11-29 架构重构批次 D 从 app_player.c 收进来)。
+ * 发请求、连 CDN、解码、推混音器的代码在 app_player.c 与 player_stream.c / player_decode.c。
  */
 #pragma once
 
@@ -141,6 +142,26 @@ static inline uint64_t player_song_end_frame(uint64_t dec_frame, int64_t remain_
 }
 
 /* 给 PCM 乘斜坡增益在 cubecore 的 cube_pcm_ramp_gain(cube_pcm.h; 混音器的"淡出后停掉"用的也是它) */
+
+/* ---- MP3 帧的三个判定(解码循环每一步都要问) ----
+ * MPEG Layer III 一帧多长(字节), 从帧头算; 和 minimp3 用的是同一个公式。0 = 不是合法的 Layer III 帧头 */
+int player_mp3_frame_length(const uint8_t *h);
+
+typedef enum {
+    PLFR_GO = 0,     /* 交给解码器 */
+    PLFR_WAIT,       /* 还没到齐: 等更多数据, 什么都别动 */
+    PLFR_LAST,       /* 这一首到此为止: 把这一帧自己的帧头(4 字节)接在它后面凑数再交给解码器, 并按"最后一帧"处理 */
+} player_frame_ready_t;
+
+/* 解码前的缓冲里有 left 字节, 头上这一帧按帧头算长 flen(0 = 帧头不合法, 比如 ID3 标签); eof = 这一首网络收完了。
+ * minimp3 的脾气(2026-11-28 读源码 + 板上实测): 交进去的这一帧后面必须跟着下一帧的帧头(4 个字节), 否则它认为
+ * 失步, 把整个解码器状态清零重同步 —— 听感是持续的杂音。所以帧头合法时要等"整帧 + 下一帧帧头"都到齐;
+ * 收完了还缺那 4 个字节, 就用这一帧自己的帧头凑数(它只看 4 个字节)。帧头不合法时照常交给它, 由它自己找下一帧 */
+player_frame_ready_t player_frame_ready(int flen, int left, bool eof);
+
+/* 这一首的数据是不是都解完了(解码循环每一步之后问): 网络收完了、环里属于这一首的不剩了, 并且
+ * 解码前的缓冲也空了 —— 或者只剩半帧 / 垃圾(这一轮什么都没解出来)而混音器有地方, 再等也等不来东西 */
+bool player_seg_done(bool eof, size_t in_ring, size_t pending_len, bool decoded_any, size_t pcm_free, size_t need_free);
 
 #ifdef __cplusplus
 }

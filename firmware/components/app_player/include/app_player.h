@@ -65,8 +65,9 @@ typedef struct {
 } app_player_diag_t;
 void app_player_diag(app_player_diag_t *out);
 
-/* 排障: 最近开始下载的那一首开头收到的压缩数据留一份(APP_PLAYER_GRAB_BYTES 字节, PSRAM), 传回电脑上
- * 用同一份解码器代码复现问题用。2026-11-28 排查"杂音"时加的 */
+/* 排障: 一首歌开头收到的压缩数据留一份(APP_PLAYER_GRAB_BYTES 字节, PSRAM), 传回电脑上用同一份解码器
+ * 代码复现问题用。2026-11-28 排查"杂音"时加的。2026-11-29 起要先 `play grab on`: 打开之后每一首开始下载时
+ * 留一份(之前是第一次播放就常驻这 96KB, 每首都留) */
 #define APP_PLAYER_GRAB_BYTES   (96 * 1024)
 /* 排障: 前 N 次"认不出的帧"的现场, 一行一条文字(给控制台) */
 #define APP_PLAYER_BAD_EVT_MAX   12
@@ -76,7 +77,7 @@ typedef struct {
     uint8_t hdr[4]; uint8_t next[4];
 } app_player_bad_evt_t;
 int app_player_bad_events(app_player_bad_evt_t *out, int max);
-const uint8_t *app_player_grab_data(void);      /* NULL = 还没有 / 内存不够 */
+const uint8_t *app_player_grab_data(void);      /* NULL = 没打开 / 还没有 / 内存不够 */
 size_t app_player_grab_len(void);
 
 /* 控制台排障: 让播放器走某条不常走的路(结果看日志) */
@@ -84,6 +85,7 @@ enum {
     APP_PLAYER_DEBUG_DROP = 1,       /* 下一圈循环假装读流断了, 走一遍"续播"的路 */
     APP_PLAYER_DEBUG_NO_PREDICT = 2, /* arg ≠ 0: 假装算不出还剩多久(没有预取、没有长淡出的那条路) */
     APP_PLAYER_DEBUG_FADE_REC = 3,   /* arg ≠ 0: 每次淡出开始时自动录 10 秒混音器的输出(用 `rec get` 取) */
+    APP_PLAYER_DEBUG_GRAB = 4,       /* arg ≠ 0: 打开排障抓取(之后每一首开始下载时留下开头的 96KB; 用 pgrab 取) */
 };
 void app_player_debug(int cmd, int32_t arg);
 

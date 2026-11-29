@@ -168,3 +168,34 @@ void player_fade_gains(player_fade_t *f, uint64_t frame0, uint64_t frames, int32
     if (g0 != NULL) *g0 = mul_q15(in0, out0);
     if (g1 != NULL) *g1 = mul_q15(in1, out1);
 }
+
+/* ==================== MP3 帧的三个判定 ==================== */
+int player_mp3_frame_length(const uint8_t *h)
+{
+    static const int br_v1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+    static const int br_v2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
+    static const int sr_v1[3][4] = { { 44100, 48000, 32000, 0 }, { 22050, 24000, 16000, 0 }, { 11025, 12000, 8000, 0 } };
+    if (h == NULL || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
+    int ver = (h[1] >> 3) & 3;                  /* 3 = MPEG1, 2 = MPEG2, 0 = MPEG2.5, 1 = 保留 */
+    if (ver == 1 || ((h[1] >> 1) & 3) != 1) return 0;       /* 只认 Layer III */
+    int bi = h[2] >> 4, si = (h[2] >> 2) & 3, pad = (h[2] >> 1) & 1;
+    if (bi == 0 || bi == 15 || si == 3) return 0;          /* 自由格式 / 非法码率 / 非法采样率: 交给解码器自己判断 */
+    int br = (ver == 3) ? br_v1[bi] : br_v2[bi];
+    int sr = sr_v1[ver == 3 ? 0 : (ver == 2 ? 1 : 2)][si];
+    int samples = (ver == 3) ? 1152 : 576;
+    return samples / 8 * br * 1000 / sr + pad;
+}
+
+player_frame_ready_t player_frame_ready(int flen, int left, bool eof)
+{
+    if (flen <= 0 || left >= flen + 4) return PLFR_GO;      /* 帧头不合法, 或者"整帧 + 下一帧帧头"都到齐了 */
+    if (eof && left >= flen) return PLFR_LAST;              /* 收完了: 整帧在, 只缺下一帧的帧头 */
+    return PLFR_WAIT;
+}
+
+bool player_seg_done(bool eof, size_t in_ring, size_t pending_len, bool decoded_any, size_t pcm_free, size_t need_free)
+{
+    if (!eof || in_ring != 0) return false;
+    if (pending_len == 0) return true;                      /* 都解完了 */
+    return !decoded_any && pcm_free >= need_free;           /* 尾巴上只剩半帧 / 垃圾: 丢掉 */
+}

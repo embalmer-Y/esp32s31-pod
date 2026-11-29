@@ -390,6 +390,59 @@ static void test_end_frame(void)
           "斜坡起点是 1, 一帧(1254 帧)之后按比例降了一点");
 }
 
+
+static void test_frame_rules(void)
+{
+    /* 帧长: MPEG1 Layer III。44.1k 320k: 144*320000/44100 = 1044; 48k 320k: 960; 44.1k 128k: 417(+padding 1);
+     * MPEG2 24k 64k: 72*64000/24000 = 192; MPEG2.5 8k 8k: 72*8000/8000 = 72 */
+    /* 帧头 4 字节: FF | 111 版本(2) 层(2) 保护(1) | 码率(4) 采样率(2) 填充(1) 私有(1) | …
+     * MPEG1 Layer III 无 CRC = FB; MPEG2 = F3; MPEG2.5 = E3。
+     * 码率索引 320k = 14(E), 128k = 9; MPEG2 / 2.5 的 64k = 8, 8k = 1。
+     * 采样率索引 44.1k = 0, 48k = 1; MPEG2 的 24k = 1; MPEG2.5 的 8k = 2 */
+    uint8_t h[4] = { 0xFF, 0xFB, 0xE0, 0x00 };      /* MPEG1, Layer III, 320k, 44.1k, no pad */
+    CHECK(player_mp3_frame_length(h) == 1044, "帧长: MPEG1 320k 44.1k = 1044");
+    h[2] = 0xE4;                                    /* 320k, 48k */
+    CHECK(player_mp3_frame_length(h) == 960, "帧长: MPEG1 320k 48k = 960");
+    h[2] = 0x92;                                    /* 128k, 44.1k, pad */
+    CHECK(player_mp3_frame_length(h) == 418, "帧长: 128k 44.1k + padding = 418");
+    h[1] = 0xF3; h[2] = 0x84;                       /* MPEG2, Layer III, 64k(索引 8), 24k */
+    CHECK(player_mp3_frame_length(h) == 192, "帧长: MPEG2 64k 24k = 192");
+    h[1] = 0xE3; h[2] = 0x18;                       /* MPEG2.5, 8k, 8k */
+    CHECK(player_mp3_frame_length(h) == 72, "帧长: MPEG2.5 8k = 72");
+    h[0] = 0xFE; h[1] = 0xFB; h[2] = 0xE0;
+    CHECK(player_mp3_frame_length(h) == 0, "帧头不对: 0");
+    h[0] = 0xFF; h[1] = 0xFC; h[2] = 0xE0;          /* MPEG1, Layer II */
+    CHECK(player_mp3_frame_length(h) == 0, "不是 Layer III: 0");
+    h[1] = 0xFB; h[2] = 0x00;                       /* 自由格式码率 */
+    CHECK(player_mp3_frame_length(h) == 0, "非法码率索引: 0");
+    h[2] = 0xEC;                                    /* 保留的采样率索引 */
+    CHECK(player_mp3_frame_length(h) == 0, "非法采样率索引: 0");
+    CHECK(player_mp3_frame_length(NULL) == 0, "空指针: 0");
+    CHECK(player_mp3_frame_length((const uint8_t *)"ID3") == 0, "ID3 标签开头: 0(交给解码器自己找)");
+
+    /* 一帧到齐了没有(320k 44.1k 的一帧 1044 字节: 要 1048 才交给解码器) */
+    CHECK(player_frame_ready(1044, 1048, false) == PLFR_GO, "整帧 + 下一帧头: 交给解码器");
+    CHECK(player_frame_ready(1044, 2000, false) == PLFR_GO, "更多也一样");
+    CHECK(player_frame_ready(1044, 1047, false) == PLFR_WAIT, "缺 1 个字节: 等");
+    CHECK(player_frame_ready(1044, 1044, false) == PLFR_WAIT, "整帧在、下一帧头没到: 等");
+    CHECK(player_frame_ready(1044, 100, false) == PLFR_WAIT, "帧本身没到齐: 等");
+    CHECK(player_frame_ready(1044, 1044, true) == PLFR_LAST, "收完了: 整帧在、缺下一帧头 → 用自己的帧头凑数");
+    CHECK(player_frame_ready(1044, 1047, true) == PLFR_LAST, "收完了: 整帧在、下一帧头只有一部分 → 同上");
+    CHECK(player_frame_ready(1044, 1043, true) == PLFR_WAIT, "收完了但帧本身不全: 等(永远等不到, 由上层按超时丢)");
+    CHECK(player_frame_ready(1044, 1048, true) == PLFR_GO, "收完了、也到齐了: 照常");
+    CHECK(player_frame_ready(0, 10, false) == PLFR_GO && player_frame_ready(0, 1, true) == PLFR_GO,
+          "帧头不合法: 照常交给解码器(它自己找下一帧)");
+
+    /* 这一首解完了没有 */
+    CHECK(player_seg_done(false, 0, 0, true, 9999, 6912) == false, "网络没收完: 不算完");
+    CHECK(player_seg_done(true, 1, 0, true, 9999, 6912) == false, "环里还有这一首的: 不算完");
+    CHECK(player_seg_done(true, 0, 0, true, 0, 6912) == true, "收完、环空、缓冲空: 解完了");
+    CHECK(player_seg_done(true, 0, 50, true, 9999, 6912) == false, "缓冲里还有、而且这一轮解出过东西: 还没完");
+    CHECK(player_seg_done(true, 0, 50, false, 9999, 6912) == true, "缓冲里剩半帧、这一轮什么都没解出、混音器有地方: 当作完");
+    CHECK(player_seg_done(true, 0, 50, false, 1000, 6912) == false, "缓冲里剩东西、这一轮没解出、但混音器满了: 不算完(可能是没地方写)");
+}
+
+
 int main(void)
 {
     int n = 0;
@@ -406,6 +459,7 @@ int main(void)
     test_prefetch_next();
     printf("  淡入淡出\n"); test_fade(); n++;
     test_end_frame();
+    printf("  MP3 帧长 / 一帧到齐了没有 / 解完了没有\n"); test_frame_rules(); n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;
