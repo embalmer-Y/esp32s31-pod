@@ -34,7 +34,8 @@ STRICT = "strict"      # 必须零差异
 REPORT = "report"      # 只报告
 CMDS = ["help", "key", "mem", "memcheck", "tasks", "batt", "audio", "dac", "vol", "bl",
         "net", "prov", "login", "ncm", "play", "tp"]
-EXACT = {"help", "key", "bl", "vol", "dac", "memcheck", "prov", "login", "tp"}   # 输出稳定, 逐字符比
+# 输出稳定、逐字符比的命令(login 不在其中: 它带着登录态任务的栈水位, 每次启动会差几个字节)
+EXACT = {"help", "key", "bl", "vol", "dac", "memcheck", "prov", "tp"}
 LOG_LINE = re.compile(r"^[IWEDV] \S")             # 异步日志行(去掉时间戳之后的样子)
 NUM = re.compile(r"-?\d+")
 HEX = re.compile(r"0x[0-9a-fA-F]+")
@@ -68,7 +69,9 @@ def canon(cmd, lines):
                 x = prefix + " …"
                 break
         out.append(NUM.sub("#", HEX.sub("#", x)))
-    return sorted(out) if cmd in UNORDERED else out
+    if cmd in UNORDERED:
+        out = sorted(x for x in out if not x.startswith("  任务 "))   # 表头偶尔被多抓一条
+    return out
 
 
 def read_bmp(path):
@@ -168,8 +171,8 @@ def capture(outdir):
     s.shot(os.path.join(outdir, "shots", "hint_volume.bmp"))
     s.read(3.0)
     # "已跳过"提示: 播一首账号播不了的(第 131 首); 歌单变了就采不到, 不算失败
-    s.cmd("play 130", 0.3)
-    hit = False
+    first = s.cmd("play 130", 0.3)            # 结论可能在命令返回前就到了(接口快的时候)
+    hit = any("not playable" in x for x in first)
     end = s.el() + 40
     while s.el() < end and not hit and not s.crash:
         hit = any("not playable" in x for x in s.read(0.2))

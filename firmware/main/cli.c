@@ -57,7 +57,8 @@
 #include "audio_test.h"
 #include "app_net.h"
 #include "app_prov_web.h"
-#include "app_ncm.h"
+#include "app_ncm.h"          /* 登录接口: app_ncm_login_transport */
+#include "ncm_library.h"       /* 歌单服务: 歌单快照、取地址、排障命令 */
 #include "app_player.h"
 #include "app_session.h"
 #include "flow.h"
@@ -622,8 +623,8 @@ static void print_songs(size_t first, size_t n)
     }
 }
 
-/* 向 ncm 任务要一首歌的地址并等结果。结果队列里可能留着上一次超时后迟到的结果(带别的 song_id),
- * 那些丢掉。地址本身不打印 */
+/* 向 ncm 任务要一首歌的地址并等结果(最多 wait 个 tick)。结果按歌的 id 领取: 播放器请求的结果不会被
+ * 这里拿走, 反过来也不会(2026-11-29 之前是一条共用的队列)。地址本身不打印 */
 static bool ask_song_url(uint64_t song_id, ncm_url_result_t *out, TickType_t wait)
 {
     if (app_ncm_request_url(song_id) != ESP_OK) return false;
@@ -631,9 +632,8 @@ static bool ask_song_url(uint64_t song_id, ncm_url_result_t *out, TickType_t wai
     for (;;) {
         TickType_t now = xTaskGetTickCount();
         if ((int32_t)(deadline - now) <= 0) return false;
-        if (!app_ncm_url_result(out, deadline - now)) return false;
-        if (out->song_id == song_id) return true;
-        printf("  (丢掉一个迟到的结果: 歌 %llu)\n", (unsigned long long)out->song_id);
+        if (app_ncm_url_take(song_id, out)) return true;
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 

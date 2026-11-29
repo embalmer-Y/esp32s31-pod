@@ -942,6 +942,58 @@ static void test_account(void)
 }
 
 /* ==================== 入口 ==================== */
+
+static void test_request_rules(void)
+{
+    char buf[64];
+
+    /* 表单编码 */
+    ncm_resp_url_encode(buf, sizeof(buf), "abcXYZ-_.~019");
+    CHECK(strcmp(buf, "abcXYZ-_.~019") == 0, "表单编码: 未保留字符原样");
+    ncm_resp_url_encode(buf, sizeof(buf), "a b+c/d");
+    CHECK(strcmp(buf, "a%20b%2Bc%2Fd") == 0, "表单编码: 其余 %XX");
+    ncm_resp_url_encode(buf, sizeof(buf), "\xE4\xBD\xA0");
+    CHECK(strcmp(buf, "%E4%BD%A0") == 0, "表单编码: 多字节按字节编");
+    ncm_resp_url_encode(buf, 5, "abcdef");
+    CHECK(strlen(buf) <= 4, "表单编码: 放不下就截断, 以 0 结尾");
+    ncm_resp_url_encode(buf, sizeof(buf), "");
+    CHECK(buf[0] == 0, "表单编码: 空串");
+    ncm_resp_url_encode(buf, sizeof(buf), NULL);
+    CHECK(buf[0] == 0, "表单编码: NULL 当空串");
+    ncm_resp_url_encode(NULL, 8, "x");
+    ncm_resp_url_encode(buf, 0, "x");
+
+    /* __csrf */
+    CHECK(ncm_resp_csrf_token("__csrf=abc123; MUSIC_U=x", buf, sizeof(buf)) && strcmp(buf, "abc123") == 0,
+          "__csrf: 十六进制才认");
+    CHECK(!ncm_resp_csrf_token("__csrf=zzz; a=b", buf, sizeof(buf)) && buf[0] == 0, "__csrf: 不是十六进制 → 空");
+    CHECK(!ncm_resp_csrf_token("MUSIC_U=x", buf, sizeof(buf)) && buf[0] == 0, "__csrf: 罐里没有 → 空");
+    CHECK(!ncm_resp_csrf_token(NULL, buf, sizeof(buf)) && buf[0] == 0, "__csrf: 空罐");
+    CHECK(ncm_resp_csrf_token("__csrf=ABCDEF0123", buf, 5) == false && buf[0] == 0, "__csrf: 放不下 → 不给半截");
+
+    /* 顶层 code */
+    CHECK(ncm_resp_code("{\"code\":200}", -1) == 200 && ncm_resp_code("{\"code\":301}", -1) == 301, "code: 取到");
+    CHECK(ncm_resp_code("{\"x\":1}", -1) == -1 && ncm_resp_code("nope", -1) == -1 && ncm_resp_code(NULL, -1) == -1,
+          "code: 没有 / 不是 JSON / NULL → 默认值");
+    CHECK(ncm_resp_code("{\"code\":\"200\"}", -1) == -1, "code: 字符串形态的 code 不算数");
+
+    /* 域名选择 */
+    CHECK(ncm_resp_host_choose(20, 15) == 0, "域名: 首选不慢就不动");
+    CHECK(ncm_resp_host_choose(-1, 15) == 1, "域名: 首选连不上 → 另一个");
+    CHECK(ncm_resp_host_choose(-1, -1) == 0, "域名: 都连不上 → 回首选");
+    CHECK(ncm_resp_host_choose(2300, 16) == 1, "域名: 首选慢、另一个明显快 → 另一个");
+    CHECK(ncm_resp_host_choose(2300, 900) == 0, "域名: 首选慢、但另一个没有明显更快 → 不动");
+    CHECK(ncm_resp_host_choose(2300, -1) == 0, "域名: 首选慢、另一个连不上 → 不动");
+    CHECK(ncm_resp_host_choose(1000, 1) == 0, "域名: 刚好到门限不算慢");
+
+    /* 每批取多少首 */
+    CHECK(ncm_resp_batch_size(0, 999) == 25, "批次: 第一批 25");
+    CHECK(ncm_resp_batch_size(25, 100) == 150 && ncm_resp_batch_size(25, 300) == 150, "批次: ≥100 KB/s 取 150");
+    CHECK(ncm_resp_batch_size(25, 30) == 50 && ncm_resp_batch_size(25, 99) == 50, "批次: 30 ~ 99 取 50");
+    CHECK(ncm_resp_batch_size(25, 29) == 25 && ncm_resp_batch_size(25, 0) == 25, "批次: 更慢取 25");
+}
+
+
 int main(void)
 {
     int n = 0;
@@ -956,6 +1008,7 @@ int main(void)
     printf("  M3 播放地址\n");     test_m3_song_url();   n++;
     printf("  M3 JSON 形态\n");    test_m3_shape();      n++;
     printf("  M3 喜欢列表\n");      test_m3_like_ids();   n++;
+    printf("  请求侧的小规则\n");  test_request_rules(); n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

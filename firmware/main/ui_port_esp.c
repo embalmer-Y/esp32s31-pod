@@ -34,7 +34,7 @@
 #include "app_ui.h"
 #include "app_prov_web.h"
 #include "app_session.h"
-#include "app_ncm.h"
+#include "ncm_library.h"
 #include "app_player.h"
 #include "drv_display.h"
 #include "drv_touch.h"

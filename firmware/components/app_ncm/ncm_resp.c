@@ -726,3 +726,62 @@ size_t ncm_resp_shape(const char *json, int depth, char *out, size_t cap)
     cJSON_Delete(root);
     return w.len;
 }
+
+/* ==================== 请求侧的小规则 ==================== */
+void ncm_resp_url_encode(char *dst, size_t cap, const char *src)
+{
+    if (dst == NULL || cap == 0) return;
+    size_t o = 0;
+    for (; src != NULL && *src && o + 4 < cap; src++) {
+        unsigned char ch = (unsigned char)*src;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            dst[o++] = (char)ch;
+        } else {
+            o += (size_t)snprintf(dst + o, 4, "%%%02X", ch);
+        }
+    }
+    dst[o] = 0;
+}
+
+bool ncm_resp_csrf_token(const char *jar, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) return false;
+    out[0] = 0;
+    char v[64];
+    if (jar == NULL || !ncm_resp_cookie_jar_get(jar, "__csrf", v, sizeof(v))) return false;
+    bool hex = v[0] != 0;
+    for (const char *q = v; *q; q++) {
+        if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F'))) hex = false;
+    }
+    if (!hex || strlen(v) >= cap) return false;
+    strcpy(out, v);
+    return true;
+}
+
+int ncm_resp_code(const char *json, int def)
+{
+    int code = def;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root != NULL) {
+        const cJSON *c = cJSON_GetObjectItemCaseSensitive(root, "code");
+        if (cJSON_IsNumber(c)) code = (int)c->valuedouble;
+        cJSON_Delete(root);
+    }
+    return code;
+}
+
+int ncm_resp_host_choose(int a_ms, int b_ms)
+{
+    if (a_ms < 0) return (b_ms >= 0) ? 1 : 0;
+    if (a_ms > NCM_HOST_SLOW_MS && b_ms >= 0 && b_ms * 4 < a_ms) return 1;
+    return 0;
+}
+
+size_t ncm_resp_batch_size(size_t loaded, int kbps)
+{
+    if (loaded == 0) return 25;
+    if (kbps >= 100) return 150;
+    if (kbps >= 30) return 50;
+    return 25;
+}

@@ -43,7 +43,7 @@
 #include "app_board.h"
 #include "app_storage.h"
 #include "app_session.h"
-#include "app_ncm.h"
+#include "ncm_library.h"      /* 歌单服务与 ncm 任务(登录接口在 app_ncm.h, 装配层不用) */
 #include "app_player.h"
 #include "app_ui.h"
 

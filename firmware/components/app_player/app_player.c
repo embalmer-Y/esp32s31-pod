@@ -52,7 +52,7 @@
 #include "pod_events.h"
 #include "mp3dec.h"
 #include "audio_mixer.h"
-#include "app_ncm.h"
+#include "ncm_library.h"
 
 static const char *TAG = "player";
 
@@ -792,19 +792,10 @@ static pl_act_t drain(int32_t *next_index)
 
 enum { PLURL_OK = 0, PLURL_FAIL = -1, PLURL_ACTED = 1 };
 
-/* 丢掉取地址结果队列里排着的旧结果(预取时发的请求, 结果回来时已经没人等了) */
-static void url_results_flush(void)
-{
-    ncm_url_result_t stale;
-    while (app_ncm_url_result(&stale, 0)) {
-        ESP_LOGI(TAG, "url: dropped a stale result for song %" PRIu64, stale.song_id);
-    }
-}
-
-/* 请 ncm 任务取一首歌的地址, 等结果(最多重试 PLAYER_MAX_RETRY 次) */
+/* 请 ncm 任务取一首歌的地址, 等结果(最多重试 PLAYER_MAX_RETRY 次)。结果按歌的 id 领取
+ * (app_ncm_url_take): 上一轮等到超时之后才回来的结果也留着, 下一轮还是这首歌, 照样能用 */
 static int get_url(uint64_t song_id, ncm_url_result_t *r, pl_act_t *act, int32_t *next_index)
 {
-    url_results_flush();
     for (unsigned attempt = 1; attempt <= PLAYER_MAX_RETRY; attempt++) {
         if (app_ncm_request_url(song_id) != ESP_OK) return PLURL_FAIL;
         int64_t deadline = now_us() + (int64_t)PL_URL_WAIT_MS * 1000;
@@ -812,10 +803,12 @@ static int get_url(uint64_t song_id, ncm_url_result_t *r, pl_act_t *act, int32_t
             *act = poll_cmd(next_index);
             if (*act != PLACT_NONE) return PLURL_ACTED;
             if (now_us() > deadline) break;
-            if (!app_ncm_url_result(r, pdMS_TO_TICKS(100))) continue;
-            if (r->song_id != song_id) continue;    /* 上一次等到超时后迟到的结果: 丢掉 */
-            if (r->err == ESP_OK) return PLURL_OK;
-            break;                                  /* 请求本身失败: 等一等再试 */
+            if (app_ncm_url_take(song_id, r)) {
+                if (r->err == ESP_OK) return PLURL_OK;
+                break;                              /* 请求本身失败: 等一等再试 */
+            }
+            *act = wait_cmd(100, next_index);       /* 还没回来: 等 100 毫秒(期间照看命令) */
+            if (*act != PLACT_NONE) return PLURL_ACTED;
         }
         ESP_LOGW(TAG, "url: attempt %u failed", attempt);
         if (attempt < PLAYER_MAX_RETRY) {
@@ -930,8 +923,7 @@ static void prefetch_tick(void)
     case PF_ASKING: {
         ncm_url_result_t r;
         bool failed = false;
-        if (app_ncm_url_result(&r, 0)) {
-            if (r.song_id != s_pf.seg.song_id) break;       /* 别的请求迟到的结果: 丢掉, 留给下一个取的人 */
+        if (app_ncm_url_take(s_pf.seg.song_id, &r)) {       /* 只领自己这首歌的结果 */
             if (r.err == ESP_OK) {
                 if (!player_url_usable(&r.url)) {
                     prefetch_not_playable(&r.url);

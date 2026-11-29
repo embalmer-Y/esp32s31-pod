@@ -170,6 +170,27 @@ int ncm_resp_song_url(const char *json, ncm_song_url_t *out);
  * depth 是往下看几层; 写满 cap 就停。返回写入的字节数 */
 size_t ncm_resp_shape(const char *json, int depth, char *out, size_t cap);
 
+/* ==================== 请求侧的小规则(纯 C; 2026-11-29 架构重构从 app_ncm.c 收进来, 好做宿主测试) ==================== */
+
+/* 表单编码(明文 api 用): 未保留字符原样, 其余 %XX。放不下就截断(以 0 结尾) */
+void ncm_resp_url_encode(char *dst, size_t cap, const char *src);
+
+/* 登录后服务器给的 __csrf 是一串十六进制: 是就拷进 out 并返回 true; 罐里没有、或不是十六进制 → false、out 置空 */
+bool ncm_resp_csrf_token(const char *jar, char *out, size_t cap);
+
+/* 响应顶层的 code; 不是 JSON、没有 code、不是数字 → def */
+int ncm_resp_code(const char *json, int def);
+
+/* 建连超过这个毫秒数算慢路 */
+#define NCM_HOST_SLOW_MS 1000
+/* 两个域名的建连毫秒数(-1 = 连不上) → 选哪个当首选: 首选(a)不慢就不动它;
+ * a 连不上、或者 a 慢而另一个明显快(不到 a 的 1/4)就选 b */
+int ncm_resp_host_choose(int a_ms, int b_ms);
+
+/* 歌曲详情下一批取多少首: 第一批小(界面尽快有东西显示), 之后按这条路实测的下载速度放大。
+ * 好路径(≥100KB/s)上 25 + 150 + 150 + …; 坏路径上每批只有 25 首 */
+size_t ncm_resp_batch_size(size_t loaded, int kbps);
+
 #ifdef __cplusplus
 }
 #endif

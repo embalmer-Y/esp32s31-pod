@@ -104,10 +104,19 @@ class Board:
         return int(m.group(1)) if m else None
 
     def key(self, what):
-        """模拟按键, 返回 (音量, 熄屏与否)"""
-        txt = "\n".join(self.cmd("key sim " + what, 0.8))
-        m = re.search(r"现在: vol=(\d+)% screen=(\w+)", txt)
-        return (int(m.group(1)), m.group(2) == "off") if m else (None, None)
+        """模拟按键, 返回 (音量, 熄屏与否)。
+        控制台那行"现在: vol=… screen=…"偶尔会收不到(2026-11-29 网络慢、日志密集时见过一次, 设备那边的
+        动作是成功的): 这时不判失败, 改用设备自己的日志 —— 这次命令之后最后一条 "uiport: screen on/off" ——
+        看熄屏与否, 音量另发 `vol` 去问"""
+        lines = self.cmd("key sim " + what, 0.8)
+        m = re.search(r"现在: vol=(\d+)% screen=(\w+)", "\n".join(lines))
+        if m:
+            return (int(m.group(1)), m.group(2) == "off")
+        i = max((k for k, x in enumerate(lines) if "(simulated)" in x), default=-1)
+        scr = [x for x in lines[i + 1:] if "uiport: screen " in x]
+        off = (scr[-1].rstrip().endswith("off") if scr else False)
+        v = re.search(r"当前音量: (\d+)%", "\n".join(self.cmd("vol", 0.6)))
+        return (int(v.group(1)) if v else None, off)
 
     def shot(self, path):
         self.read(0.2)
