@@ -169,6 +169,13 @@ void session_logic_poll_result(session_logic_t *s, bool ok, ncm_qr_code_t code)
     }
 }
 
+session_check_step_t session_logic_check_next(int cur, bool step_ok, bool logged_in)
+{
+    if (!(step_ok && !logged_in)) return SESSION_STEP_DONE;   /* 请求失败, 或者已经登录: 停 */
+    if (cur < SESSION_STEP_ACCOUNT_PLAIN || cur >= SESSION_STEP_ACCOUNT_WEAPI) return SESSION_STEP_DONE;
+    return (session_check_step_t)(cur + 1);
+}
+
 void session_logic_check_result(session_logic_t *s, bool ok, bool logged_in,
                                 const char *nickname, uint64_t uid)
 {

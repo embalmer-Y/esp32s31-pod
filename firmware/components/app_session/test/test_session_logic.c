@@ -587,6 +587,41 @@ static void test_text(void)
     CHECK(strcmp(session_state_word(SESSION_ST_LOGGED_IN), "logged_in") == 0, "已登录的短词");
 }
 
+static void test_check_steps(void)
+{
+    /* 请求成功却没登录: 往下走; 四步做完就停 */
+    CHECK(session_logic_check_next(SESSION_STEP_ACCOUNT_PLAIN, true, false) == SESSION_STEP_REFRESH_PLAIN,
+          "① 成功没登录 → ②");
+    CHECK(session_logic_check_next(SESSION_STEP_REFRESH_PLAIN, true, false) == SESSION_STEP_REFRESH_WEAPI,
+          "② 成功没登录 → ③");
+    CHECK(session_logic_check_next(SESSION_STEP_REFRESH_WEAPI, true, false) == SESSION_STEP_ACCOUNT_WEAPI,
+          "③ 成功没登录 → ④");
+    CHECK(session_logic_check_next(SESSION_STEP_ACCOUNT_WEAPI, true, false) == SESSION_STEP_DONE,
+          "④ 成功没登录 → 停(四步做完)");
+    /* 已经登录: 停, 不再往下 */
+    CHECK(session_logic_check_next(SESSION_STEP_ACCOUNT_PLAIN, true, true) == SESSION_STEP_DONE, "① 就登录了: 停");
+    CHECK(session_logic_check_next(SESSION_STEP_REFRESH_PLAIN, true, true) == SESSION_STEP_DONE, "② 登录了: 停");
+    CHECK(session_logic_check_next(SESSION_STEP_ACCOUNT_WEAPI, true, true) == SESSION_STEP_DONE, "④ 登录了: 停");
+    /* 请求失败: 停(交给自动重试, 不再往下试别的发法) */
+    CHECK(session_logic_check_next(SESSION_STEP_ACCOUNT_PLAIN, false, false) == SESSION_STEP_DONE, "① 请求失败: 停");
+    CHECK(session_logic_check_next(SESSION_STEP_REFRESH_WEAPI, false, false) == SESSION_STEP_DONE, "③ 请求失败: 停");
+    CHECK(session_logic_check_next(SESSION_STEP_REFRESH_PLAIN, false, true) == SESSION_STEP_DONE,
+          "请求失败时即使看着像登录了也不算: 停");
+    /* 越界的步号 */
+    CHECK(session_logic_check_next(0, true, false) == SESSION_STEP_DONE && session_logic_check_next(9, true, false) == SESSION_STEP_DONE,
+          "步号不对: 停");
+
+    /* 整条路: 板上实测过的那种(① 就登录)只走一步; 最坏的情况四步都走 */
+    int steps = 1;
+    int next = session_logic_check_next(1, true, false);
+    while (next != SESSION_STEP_DONE) {
+        steps++;
+        next = session_logic_check_next(next, true, false);
+    }
+    CHECK(steps == 4, "一路没登录: 正好四步");
+    CHECK(session_logic_check_next(1, true, true) == SESSION_STEP_DONE, "① 就登录: 只走一步");
+}
+
 int main(void)
 {
     int n = 0;
@@ -602,6 +637,7 @@ int main(void)
     printf("  掉线\n");               test_offline();                  n++;
     printf("  杂项\n");               test_misc();                     n++;
     printf("  文案与短词\n");         test_text();                     n++;
+    printf("  新 cookie 罐的四步确认\n"); test_check_steps();          n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

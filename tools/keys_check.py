@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import time
+from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import s31pod_console as c      # noqa: E402
@@ -55,6 +56,8 @@ class Board:
         self.buf = b""
         self.t0 = time.time()
         self.crash = False
+        self.seen = deque(maxlen=800)   # 读到的行(最近 800 行), 每项 (序号, 行): wait_log 先在这里找, 见 wait_log
+        self.seq = 0                     # 读到的行数(绝对序号, 不随 seen 滚动)
 
     def el(self):
         return time.time() - self.t0
@@ -70,6 +73,8 @@ class Board:
                 raw, b = b.split(b"\n", 1)
                 s = raw.decode("utf-8", errors="replace").rstrip("\r")
                 out.append(s)
+                self.seq += 1
+                self.seen.append((self.seq, s))
                 self.log.write(s + "\n")
                 if "Guru Meditation" in s or "panic'ed" in s:
                     self.crash = True
@@ -98,6 +103,27 @@ class Board:
             if any("startup complete" in s for s in got):
                 return True
         return False
+
+    def mark(self):
+        """现在的位置。之后 wait_log(..., since=这个值) 只认这之后读到的行 ——
+        等一个会重复出现的日志(每轮都开一次窗、每次都拿一次 IP)时, 先 mark 再发命令"""
+        return self.seq
+
+    def wait_log(self, pattern, secs, since=0):
+        """等日志里出现 pattern, 返回的行(超时 None): 先在已经读到的行里找, 再继续读。
+        为什么要先找已读的: 命令刚发出那几行里就回来的日志(接口快的时候)会被 cmd() 读走, 之后再"等"它
+        永远等不到 —— 2026-11-29 这一个错犯了四次。但"已读的行"是累积的: 等一个会重复的模式时必须给 since
+        (见 mark), 否则会拿旧的那一行交差 —— 第一版就犯了这一个, 配网冒烟里"关窗后重新联网"前五轮是假通过"""
+        rx = re.compile(pattern)
+        for n, line in self.seen:
+            if n > since and rx.search(line):
+                return line
+        end = self.el() + secs
+        while self.el() < end and not self.crash:
+            for line in self.read(0.3):
+                if rx.search(line):
+                    return line
+        return None
 
     def batt(self):
         m = re.search(r"vbus=\w+ (\d+)mV", "\n".join(self.cmd("batt", 0.5)))

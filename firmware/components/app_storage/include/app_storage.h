@@ -25,9 +25,6 @@ esp_err_t app_storage_init(void);
 /* 同步挂载(幂等: 已挂载直接返回 OK)。无卡/失败返回错误 —— 插拔卡后可再次调用重试 */
 esp_err_t app_storage_mount(void);
 
-/* 台调诊断: 已挂载 → 文件写读自检(用 logs/probe.txt); 未挂载 → 打印 TF 卡引脚电平 */
-void app_storage_probe(void);
-
 bool app_storage_ok(void);
 
 /* 组绝对路径: snprintf 语义, 返回长度; 未挂载时仍生成路径(调用方自查) */

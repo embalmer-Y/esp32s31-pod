@@ -296,6 +296,17 @@ static void test_texts(void)
         CHECK(strncmp(buf, "连接失败", 12) != 0, "已知原因码在短版里也有专门文案");
     }
 
+    /* 扫描结果里的加密方式数值 → 类别 */
+    CHECK(prov_sec_from_auth(0) == PROV_SEC_OPEN, "开放网络");
+    CHECK(prov_sec_from_auth(2) == PROV_SEC_PSK && prov_sec_from_auth(3) == PROV_SEC_PSK &&
+          prov_sec_from_auth(4) == PROV_SEC_PSK && prov_sec_from_auth(6) == PROV_SEC_PSK &&
+          prov_sec_from_auth(7) == PROV_SEC_PSK && prov_sec_from_auth(8) == PROV_SEC_PSK,
+          "WPA / WPA2 / WPA3 个人版、WAPI: 个人版");
+    CHECK(prov_sec_from_auth(1) == PROV_SEC_UNSUPPORTED, "WEP: 不支持");
+    CHECK(prov_sec_from_auth(5) == PROV_SEC_UNSUPPORTED, "企业版: 不支持");
+    CHECK(prov_sec_from_auth(9) == PROV_SEC_UNSUPPORTED && prov_sec_from_auth(200) == PROV_SEC_UNSUPPORTED,
+          "OWE 和不认识的数值: 不支持");
+
     CHECK_STR(prov_state_word(PROV_ST_WAIT_PHONE), "wait", "wait");
     CHECK_STR(prov_state_word(PROV_ST_PHONE_CONNECTED), "phone", "phone");
     CHECK_STR(prov_state_word(PROV_ST_CONNECTING), "connecting", "connecting");

@@ -56,9 +56,6 @@ bool app_net_ready(void);
 /* STA 当前关联的热点/信号/IP(轻量, 可在定时器回调里调)。返回是否已取得 IP */
 bool app_net_link_info(app_net_link_t *out);
 
-/* 配网窗口配套: 抑制/恢复 STA 自动重连 —— 窗口期热点与网页服务接管射频状态机,
- * 我方 handler 不得抢连/排重连。app_net_ap_enable() 会自动打开它 */
-void app_net_prov_guard(bool on);
 
 /* ==================== 配网窗口(M1; app_prov_web 调用) ==================== */
 
@@ -73,7 +70,6 @@ esp_err_t app_net_ap_enable(const char *ssid, const char *password, uint8_t max_
  * 恢复自动重连 → 重新启动 WiFi(STA_START 事件触发自动连接, 连的是驱动里当前的配置)。
  * 注意会断开 STA 已有的连接(模式切换要求先停 WiFi) */
 esp_err_t app_net_ap_disable(void);
-bool app_net_ap_is_up(void);
 
 /* 热点的网络接口句柄(配网的 HTTP 服务器只绑定在它上面); 热点没开 = NULL */
 esp_netif_t *app_net_ap_netif(void);

@@ -24,15 +24,13 @@
 
 #include "cubecore.h"
 #include "pod_events.h"
-#include "credstore.h"
-#include "trust.h"
 #include "app_ncm.h"
 #include "app_net.h"
 #include "session_logic.h"
+#include "session_store.h"
 
 static const char *TAG = "session";
 
-#define CRED_NAME        "ncm.cookie"
 #define QR_BITS_SIZE     512           /* 10×10 版本的码最大 57×57 位 = 407 字节 */
 #define CREQ_TIMEOUT_MS  15000         /* 等登录态任务办完一次读 cookie: 它可能正卡在一次请求里 */
 
@@ -55,12 +53,6 @@ _Static_assert(SESS_SAME(SESSION_ST_OFFLINE, CUBE_LOGIN_OFFLINE) &&
 static session_logic_t s_logic;             /* 只在登录态任务里读写 */
 static TaskHandle_t s_task;
 static bool s_started;
-
-/* 凭据存储(只在登录态任务里访问: 读写 NVS, 要求内部 RAM 的栈) */
-static trust_ctx_t s_trust;
-static credstore_t s_store;
-static bool s_store_ready;
-static int s_cookie_ver;                    /* credstore 里 ncm.cookie 的版本号; 0 = 没有 */
 
 /* 二维码: 当前这张的 key(不进日志)与位图(PSRAM); 上一张的位图留到再下一张生成才释放,
  * 再下一张用一块新缓冲 */
@@ -107,81 +99,7 @@ static cube_login_evt_t s_last_evt;         /* 上一次发出的事件(去重�
 static unsigned s_stack_hw = 0xFFFFFFFFu;   /* 做过动作后本任务的最小栈高水位 */
 
 
-/* ==================== 凭据存储 ==================== */
-
-static int rng_cb(void *ud, uint8_t *out, size_t len)
-{
-    (void)ud;
-    esp_fill_random(out, len);
-    return 0;
-}
-
-static void store_init(void)
-{
-    static const trust_rng_t rng = { .rng = rng_cb, .ud = NULL };
-    uint8_t key[32];
-    /* 首次开机这里会生成设备密钥并写 NVS —— 所以本任务的栈必须在内部 RAM */
-    if (trust_init(&s_trust, &rng) != 0 || trust_dev_key(&s_trust, key) != 0) {
-        ESP_LOGE(TAG, "device key unavailable: login state cannot be stored");
-        return;
-    }
-    s_store_ready = credstore_init(&s_store, key) == CRED_RES_OK;
-    cube_wipe(key, sizeof(key));
-    if (!s_store_ready) ESP_LOGE(TAG, "credstore init failed");
-}
-
-/* 读出 cookie 到 out。0 = 读到; 1 = 没有(或已经解不开); -1 = 读取出错 */
-static int cookie_load(char *out, size_t cap)
-{
-    if (!s_store_ready) return -1;
-    size_t len = 0;
-    int rc = credstore_get(&s_store, CRED_NAME, out, cap, &len);
-    if (rc == CRED_RES_NOTFND) {
-        s_cookie_ver = 0;
-        return 1;
-    }
-    return rc == CRED_RES_OK ? 0 : -1;
-}
-
-static bool cookie_save(const char *cookie)
-{
-    if (!s_store_ready) return false;
-    uint32_t ver = 0;
-    int rc = credstore_set(&s_store, CRED_NAME, cookie, (uint32_t)s_cookie_ver, &ver);
-    if (rc == CRED_RES_CONFLICT) {
-        /* 版本号对不上: 按存储里现在的版本再写一次 */
-        int cur = credstore_version(&s_store, CRED_NAME);
-        rc = credstore_set(&s_store, CRED_NAME, cookie, cur > 0 ? (uint32_t)cur : 0, &ver);
-    }
-    if (rc != CRED_RES_OK) {
-        ESP_LOGE(TAG, "cookie save failed: %d", rc);
-        return false;
-    }
-    s_cookie_ver = (int)ver;
-    return true;
-}
-
-static bool cookie_delete(void)
-{
-    if (!s_store_ready) return false;
-    int cur = credstore_version(&s_store, CRED_NAME);
-    if (cur < 0) {
-        s_cookie_ver = 0;
-        return true;
-    }
-    uint32_t ver = 0;
-    int rc = credstore_delete(&s_store, CRED_NAME, (uint32_t)cur, &ver);
-    if (rc == CRED_RES_NOTFND) {
-        s_cookie_ver = 0;
-        return true;
-    }
-    if (rc != CRED_RES_OK) {
-        ESP_LOGE(TAG, "cookie delete failed: %d", rc);
-        return false;
-    }
-    s_cookie_ver = 0;
-    return true;
-}
+/* 凭据的存取在 session_store.c(2026-11-29 架构重构: 原来这一节在这里) */
 
 /* ==================== 二维码 ==================== */
 
@@ -236,7 +154,7 @@ static void publish(void)
     s_snap.state = evt.state;
     s_snap.can_refresh = evt.can_refresh;
     s_snap.has_cookie = s_logic.has_cookie ? 1 : 0;
-    s_snap.cookie_ver = s_cookie_ver;
+    s_snap.cookie_ver = session_store_version();
     s_snap.uid = s_logic.uid;
     s_snap.qr = s_qr_bits;                 /* 新码在 run_action 里生成, 这里一并记下 */
     s_snap.qr_size = s_qr_size;
@@ -251,6 +169,20 @@ static void publish(void)
 }
 
 /* ==================== 执行动作 ==================== */
+
+/* 新 cookie 罐"四步确认"里的一步(次序见 session_logic.h 的 session_logic_check_next):
+ *   ① 明文: 账号信息
+ *   ② 明文: 登录刷新 → 账号信息
+ *   ③ weapi: 登录刷新 → 账号信息
+ *   ④ weapi: 账号信息 */
+static void run_check_step(int step, ncm_account_resp_t *acc, esp_err_t *err)
+{
+    ncm_transport_t t = (step <= 2) ? NCM_T_PLAIN : NCM_T_WEAPI;
+    if (step == 2 || step == 3) {
+        (void)app_ncm_login_refresh_t(s_pending, sizeof(s_pending), t);
+    }
+    *err = app_ncm_account_t(s_pending, t, acc);
+}
 
 static void run_action(session_action_t act)
 {
@@ -290,32 +222,25 @@ static void run_action(session_action_t act)
              *   ④ weapi: 账号信息
              * 2026-11-28 实测: 新流程扫码后下发的不是 MUSIC_U 而是 MUSIC_R_U 等 12 个 cookie,
              * 它们怎么才能当登录态用还没弄清, 所以每一步的结果都写进日志(不含 cookie 的值) */
-            esp_err_t err = app_ncm_account_t(s_pending, NCM_T_PLAIN, &acc);
-            bool ok = (err == ESP_OK);
-            bool more = ok && !acc.logged_in;
-            if (more) {
-                ESP_LOGI(TAG, "fresh jar: not a login yet (plain account) -> step 2: refresh(plain)");
-                (void)app_ncm_login_refresh_t(s_pending, sizeof(s_pending), NCM_T_PLAIN);
-                err = app_ncm_account_t(s_pending, NCM_T_PLAIN, &acc);
+            /* 走不走下一步由 session_logic_check_next 决定(有宿主测试): 上一步请求成功、却还没登录才继续 */
+            static const char *const step_log[] = {
+                NULL,
+                "fresh jar: not a login yet (plain account) -> step 2: refresh(plain)",
+                "fresh jar: still not a login -> step 3: refresh(weapi) + account(weapi)",
+                "fresh jar: still not a login -> step 4: account(weapi) without refresh",
+            };
+            esp_err_t err = ESP_FAIL;
+            bool ok = false;
+            for (int step = 1;; step++) {
+                run_check_step(step, &acc, &err);
                 ok = (err == ESP_OK);
-                more = ok && !acc.logged_in;
-            }
-            if (more) {
-                ESP_LOGI(TAG, "fresh jar: still not a login -> step 3: refresh(weapi) + account(weapi)");
-                (void)app_ncm_login_refresh_t(s_pending, sizeof(s_pending), NCM_T_WEAPI);
-                err = app_ncm_account_t(s_pending, NCM_T_WEAPI, &acc);
-                ok = (err == ESP_OK);
-                more = ok && !acc.logged_in;
-            }
-            if (more) {
-                ESP_LOGI(TAG, "fresh jar: still not a login -> step 4: account(weapi) without refresh");
-                err = app_ncm_account_t(s_pending, NCM_T_WEAPI, &acc);
-                ok = (err == ESP_OK);
+                if (session_logic_check_next(step, ok, acc.logged_in) == SESSION_STEP_DONE) break;
+                ESP_LOGI(TAG, "%s", step_log[step]);
             }
             session_logic_check_result(&s_logic, ok, acc.logged_in, acc.nickname, acc.uid);
         } else {
             char cookie[NCM_COOKIE_MAX] = "";
-            int lc = cookie_load(cookie, sizeof(cookie));
+            int lc = session_store_cookie_load(cookie, sizeof(cookie));
             if (lc == 0) {
                 esp_err_t err = app_ncm_account(cookie, &acc);
                 session_logic_check_result(&s_logic, err == ESP_OK, acc.logged_in, acc.nickname,
@@ -331,14 +256,14 @@ static void run_action(session_action_t act)
         break;
     }
     case SESSION_ACT_SAVE_COOKIE:
-        session_logic_save_result(&s_logic, cookie_save(s_pending));
+        session_logic_save_result(&s_logic, session_store_cookie_save(s_pending));
         if (s_logic.state == SESSION_ST_LOGGED_IN) {
             cube_wipe(s_pending, sizeof(s_pending));
             s_key[0] = 0;
         }
         break;
     case SESSION_ACT_CLEAR_COOKIE:
-        session_logic_clear_result(&s_logic, cookie_delete());
+        session_logic_clear_result(&s_logic, session_store_cookie_delete());
         break;
     default:
         break;
@@ -354,7 +279,7 @@ static void cookie_request_serve(void)
 {
     /* 持锁期间写调用方的缓冲: 调用方超时放弃时会先等这把锁, 保证它返回后没人再碰它的缓冲 */
     xSemaphoreTake(s_creq.lock, portMAX_DELAY);
-    int lc = cookie_load(s_creq.buf, s_creq.cap);
+    int lc = session_store_cookie_load(s_creq.buf, s_creq.cap);
     s_creq.res = (lc == 0) ? ESP_OK : (lc == 1 ? ESP_ERR_NOT_FOUND : ESP_FAIL);
     s_creq.active = false;
     xSemaphoreGive(s_creq.done);
@@ -373,7 +298,7 @@ static void handle_requests(void)
     }
     if (s_req_logout) {
         s_req_logout = false;
-        ESP_LOGI(TAG, "logout: %s", cookie_delete() ? "cookie deleted" : "cookie delete failed");
+        ESP_LOGI(TAG, "logout: %s", session_store_cookie_delete() ? "cookie deleted" : "cookie delete failed");
         session_logic_forget(&s_logic);
         cube_wipe(s_pending, sizeof(s_pending));
         s_key[0] = 0;
@@ -396,11 +321,8 @@ static void session_task(void *arg)
 {
     (void)arg;
     ESP_LOGI(TAG, "login state task up (transport: %s)", app_ncm_login_transport());
-    store_init();
-    s_cookie_ver = s_store_ready ? credstore_version(&s_store, CRED_NAME) : -1;
-    if (s_cookie_ver < 0) s_cookie_ver = 0;
-
-    session_logic_init(&s_logic, s_cookie_ver > 0);
+    session_store_init();
+    session_logic_init(&s_logic, session_store_version() > 0);
     s_req_net = false;
     session_logic_net(&s_logic, s_net_up);
     publish();
@@ -556,7 +478,7 @@ int app_session_cookie_version(void)
 
 bool app_session_store_ready(void)
 {
-    return s_store_ready;
+    return session_store_ready();
 }
 
 unsigned app_session_stack_high_water(void)

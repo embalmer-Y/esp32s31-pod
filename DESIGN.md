@@ -350,14 +350,15 @@ esp-pod/
 │       ├── drv_display/  drv_touch/  drv_audio/  drv_board/     L1
 │       ├── app_kv/              【新】NVS 键值存储(音量 / 亮度 / WiFi 凭据 / 设备 id 的读写都走它; 写完读回核对)
 │       ├── app_settings/        【新】音量 / 亮度的保存(改了立刻生效, 最后一次改动 2 秒后写一次)
-│       ├── app_net/             STA 连接 / 凭据 / 热点与扫描
-│       ├── app_prov_web/        配网窗口生命周期 / 内置网页服务 / 判定逻辑 / 网页
+│       ├── app_net/             STA 连接(app_net.c) / 凭据(app_net_creds.c) / 热点、试连与扫描(app_net_ap.c);
+│       │                        共用的状态在私有的 app_net_internal.h
+│       ├── app_prov_web/        窗口生命周期(prov_web.c) / 网页服务的四个地址(prov_http.c) / 判定逻辑与文案(prov_logic.c) / 网页(prov_page.c)
 │       ├── app_audio/           混音器
-│       ├── app_storage/  app_board/  credstore/
+│       ├── app_storage/  app_board/  credstore/     (SD 卡的排障命令在装配层的控制台里)
 │       ├── app_ncm/             HTTP 传输 / 登录接口 / 歌单接口 / 歌单缓存与任务 / 调试探测 / 响应解析 / weapi
 │       ├── app_player/          任务与命令(app_player.c) / 读流与缓冲(player_stream.c) / 解码(player_decode.c)
 │       │                        / 诊断(player_diag.c) / 判定逻辑(player_logic.c); 内部约定 player_internal.h
-│       ├── app_session/         登录态任务 / 凭据存取 / 判定逻辑
+│       ├── app_session/         登录态任务(app_session.c) / 登录 cookie 的存取(session_store.c) / 判定逻辑(session_logic.c)
 │       └── app_ui/              页面管理器、各页面、界面数据模型、文本工具、图标、二维码绘制、字库
 └── tools/                       s31pod_console.py、s31pod_flash.sh、check_layers、mem_budget_check、host_tests、
                                  gen_lv_font、prov_web_sim、qr_decode_check、ncm_probe、
@@ -377,15 +378,15 @@ esp-pod/
 | `drv_display` / `drv_touch` / `drv_audio` / `drv_board` | L1 | 面板 / 触摸芯片 / DAC 与 I2S / PMIC 与 RTC 的寄存器级驱动 | `drv_*.h` | — |
 | `app_kv` | L2 | NVS 键值读写(u8 / 字符串 / 二进制块 / 删除);写完读回核对;没存过统一报 `ESP_ERR_NOT_FOUND` | `app_kv.h` | — |
 | `app_settings` | L2 | 音量、亮度:读出保存的值;改了之后"最后一次改动 2 秒后写一次",可立即保存 | `app_settings.h` | 落盘在 `esp_timer` 任务上做 |
-| `app_net` | L2 | WiFi 连接与断线重连、SNTP、凭据存取、热点开关、扫描、试连 | `app_net.h` | 库自建 |
-| `app_prov_web` | L2 | 配网窗口:热点 + 内置网页 + 提交试连 + 关窗 | `app_prov_web.h` | `prov`(窗口期) |
+| `app_net` | L2 | WiFi 连接与断线重连、SNTP、凭据存取、热点开关、扫描、试连(组件内按这三块分文件, 共用一组状态) | `app_net.h` | 库自建 |
+| `app_prov_web` | L2 | 配网窗口:热点 + 内置网页 + 提交试连 + 关窗(网页服务在 `prov_http.c`, 窗口状态经一个宿主结构交给它) | `app_prov_web.h` | `prov`(窗口期)、httpd(窗口期) |
 | `app_audio` | L2 | 混音器:多音源混合、预填充、音量、停声淡出 | `audio_mixer.h` | `mixer` |
 | `app_storage` | L2 | SD 卡挂载与读写(缓存预留给以后) | `app_storage.h` | `sdmount`(瞬态) |
 | `app_board` | L2 | 板级监测:按键消抖、PMIC 中断、电池轮询、RTC 时间桥 → 事件 | `app_board.h` | `board` |
 | `credstore` | L2 | 凭据加密容器、信任区、密码学端口 | `credstore.h` | —(只由登录态任务调用) |
 | `app_ncm` | L3 | 网易云接口:HTTP 传输与域名选择、登录三接口、歌单接口、歌单缓存、应答取地址 | `app_ncm.h`(登录) `ncm_library.h`(歌单服务) | `ncm` |
 | `app_player` | L3 | 播放器:取地址 → 连 CDN → 读流 → 解码 → 推混音器;预取、淡入淡出、续播。**还是一个任务、一个状态机**,组件内按"网络这一边 / 解码这一边 / 诊断"分文件(2026-11-29),共享的常量、状态与函数在私有的 `player_internal.h` | `app_player.h`(控制、状态、诊断) `player_logic.h`(纯判定,宿主可测) | `player` |
-| `app_session` | L3 | 登录态:二维码登录流程、cookie 落盘、失效处理 | `app_session.h` | `session` |
+| `app_session` | L3 | 登录态:二维码登录流程、cookie 落盘、失效处理(新 cookie 罐的"四步确认"走不走下一步是 `session_logic` 里的纯规则) | `app_session.h` | `session` |
 | `app_ui` | L4 | 页面、页面管理器、限时提示、界面数据模型契约 | `app_ui.h` `ui_model.h` | `taskLVGL` |
 | `main` + `shell` | L5 | 初始化顺序;显示哪一页;按键语义;音量 / 亮度 / 熄屏;界面模型后端;控制台 | `shell.h` `ui_port_esp.h` | `cli` |
 

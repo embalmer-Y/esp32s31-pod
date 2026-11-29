@@ -24,6 +24,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"              /* sdprobe: 读 TF 卡引脚电平 */
 #include "driver/usb_serial_jtag.h"
 #include "lwip/netdb.h"             /* net diag: DNS 计时 */
 #include "lwip/sockets.h"           /* net diag: TCP 连接计时 */
@@ -1152,6 +1153,44 @@ static void cmd_utree(void)
     lvgl_port_unlock();
 }
 
+/* 诊断(2026-11-29 从 app_storage 挪到这里: 它只是打印, 不属于存储服务): 已挂载 → 文件写读自检(用
+ * logs/probe.txt); 未挂载 → 把 TF 卡引脚配成上拉输入读电平 */
+static void cmd_sdprobe(void)
+{
+    if (app_storage_ok()) {
+        /* 已挂载: 文件系统级写读自检(不动缓存, 用 logs/probe.txt) */
+        const char *msg = "sd rw probe";
+        esp_err_t e = app_storage_write("logs/probe.txt", msg, strlen(msg));
+        size_t n = 0;
+        char *back = app_storage_read("logs/probe.txt", &n);
+        printf("  probe: 已挂载, 文件写读: %s/%s '%s'\n", esp_err_to_name(e),
+               back ? "read-ok" : "READ-FAIL", back ? back : "");
+        free(back);
+        return;
+    }
+    /* 未挂载: 全脚输入上拉读基准(卡在位时 D0..D3 被卡内上拉稳定拉高; 无卡悬空读上拉) */
+    const int pins[] = { BOARD_PIN_TF_CLK, BOARD_PIN_TF_CMD,
+                         BOARD_PIN_TF_D0, BOARD_PIN_TF_D1,
+                         BOARD_PIN_TF_D2, BOARD_PIN_TF_D3 };
+    gpio_config_t in = {
+        .pin_bit_mask = 0,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+        in.pin_bit_mask |= 1ULL << pins[i];
+    }
+    gpio_config(&in);
+    vTaskDelay(pdMS_TO_TICKS(2));
+    printf("  probe(未挂载): clk=%d cmd=%d d0=%d d1=%d d2=%d d3=%d\n",
+           gpio_get_level(BOARD_PIN_TF_CLK),
+           gpio_get_level(BOARD_PIN_TF_CMD),
+           gpio_get_level(BOARD_PIN_TF_D0),
+           gpio_get_level(BOARD_PIN_TF_D1),
+           gpio_get_level(BOARD_PIN_TF_D2),
+           gpio_get_level(BOARD_PIN_TF_D3));
+}
+
 /* ==================== 命令分发 ==================== */
 
 static void handle_line(char *line)
@@ -1235,7 +1274,7 @@ static void handle_line(char *line)
     } else if (strcmp(line, "sdretry") == 0) {
         printf("  sd retry: %s\n", esp_err_to_name(app_storage_mount()));
     } else if (strcmp(line, "sdprobe") == 0) {
-        app_storage_probe();
+        cmd_sdprobe();
     } else if (strcmp(line, "sdtest") == 0) {
         sd_bench_run(arg != NULL ? atoi(arg) : 8);
     } else if (strcmp(line, "prov") == 0) {

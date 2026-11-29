@@ -96,6 +96,25 @@ void session_logic_check_result(session_logic_t *s, bool ok, bool logged_in,
 void session_logic_save_result(session_logic_t *s, bool ok);
 void session_logic_clear_result(session_logic_t *s, bool ok);
 
+/* ---- 新 cookie 罐的"四步确认"(2026-11-29 从执行层挪进逻辑层, 好做宿主测试) ----
+ * 刚扫码拿到的 cookie 罐逐个组合问服务器, 哪一步它说"已登录"就停(2026-11-28 实测: 新流程下发的
+ * 不一定是 MUSIC_U, 它们怎么才能当登录态用还没弄清, 所以多试几步):
+ *   ① 明文: 账号信息            ② 明文: 登录刷新 → 账号信息
+ *   ③ weapi: 登录刷新 → 账号信息  ④ weapi: 账号信息
+ * 每做完一步, 把"请求成功没有 / 服务器说登录了没有"喂进来, 它给出下一步; 停下来之后把最后一步的
+ * 结果喂给 session_logic_check_result */
+typedef enum {
+    SESSION_STEP_DONE = 0,                 /* 停: 不再做下一步 */
+    SESSION_STEP_ACCOUNT_PLAIN = 1,        /* ① */
+    SESSION_STEP_REFRESH_PLAIN,            /* ② */
+    SESSION_STEP_REFRESH_WEAPI,            /* ③ */
+    SESSION_STEP_ACCOUNT_WEAPI,            /* ④ */
+} session_check_step_t;
+
+/* 做完 cur 这一步(请求成功 = step_ok, 服务器说已登录 = logged_in)之后该做哪一步:
+ * 只有"请求成功、却还没登录"才往下走; 请求失败(交给自动重试)、已经登录、或者四步做完了都停 */
+session_check_step_t session_logic_check_next(int cur, bool step_ok, bool logged_in);
+
 /* 用户点"刷新二维码":
  *   等扫码 / 已扫码 / 过期: 丢掉当前这张码, 重新取一张;
  *   出错: 立刻重来出错的那一步 —— 涉及 cookie 的三步(确认 / 落盘 / 删除)重来原步骤, 不让

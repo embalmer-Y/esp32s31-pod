@@ -33,17 +33,7 @@ def check(name, ok, detail=""):
     print(f"[{tag}] {name}" + (f" —— {detail}" if detail else ""), flush=True)
 
 
-def wait_log(s, pattern, secs):
-    """等日志里出现 pattern; 返回第一次出现的行(超时 None)"""
-    rx = re.compile(pattern)
-    end = s.el() + secs
-    while s.el() < end and not s.crash:
-        for line in s.read(0.3):
-            m = rx.search(line)
-            if m:
-                return line
-    return None
-
+wait_log = lambda s, pattern, secs, since=0: s.wait_log(pattern, secs, since)   # 在 Board 里(先搜已读的行)
 
 def play_stat(txt):
     a = re.search(r"play: (\S+?) \|", txt)
@@ -126,8 +116,9 @@ def run(prefix):
         check("6 置灰", None, f"歌单只有 {n} 首")
 
     # 7 重新载入回真的歌单
+    here = s.mark()                              # 载入完成的日志前面已经有过一条: 只认这次命令之后的
     s.cmd("ncm load", 0.5)
-    line = wait_log(s, r"library: ready \(\d+ / \d+ songs\)", 240)
+    line = wait_log(s, r"library: ready \(\d+ / \d+ songs\)", 240, here)
     m2 = re.search(r"ready \((\d+) / (\d+) songs\)", line) if line else None
     check("7 `ncm load` 重新载入回真的歌单", m2 is not None and int(m2.group(1)) == n,
           (f"{m2.group(1)} 首" if m2 else "240 秒内没载完"))

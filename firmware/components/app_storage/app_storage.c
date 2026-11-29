@@ -29,7 +29,6 @@
 #include "freertos/task.h"
 
 #include "driver/sdmmc_host.h"
-#include "driver/gpio.h"
 #include "sdmmc_cmd.h"
 #include "esp_vfs_fat.h"
 #include "board_pins.h"
@@ -131,42 +130,6 @@ esp_err_t app_storage_mount(void)
     err = mount_sdmmc();
     xSemaphoreGive(s_mount_lock);
     return err;
-}
-
-void app_storage_probe(void)
-{
-    if (s_ok) {
-        /* 已挂载: 文件系统级写读自检(不动缓存, 用 logs/probe.txt) */
-        const char *msg = "sd rw probe";
-        esp_err_t e = app_storage_write("logs/probe.txt", msg, strlen(msg));
-        size_t n = 0;
-        char *back = app_storage_read("logs/probe.txt", &n);
-        printf("  probe: 已挂载, 文件写读: %s/%s '%s'\n", esp_err_to_name(e),
-               back ? "read-ok" : "READ-FAIL", back ? back : "");
-        free(back);
-        return;
-    }
-    /* 未挂载: 全脚输入上拉读基准(卡在位时 D0..D3 被卡内上拉稳定拉高; 无卡悬空读上拉) */
-    const int pins[] = { BOARD_PIN_TF_CLK, BOARD_PIN_TF_CMD,
-                         BOARD_PIN_TF_D0, BOARD_PIN_TF_D1,
-                         BOARD_PIN_TF_D2, BOARD_PIN_TF_D3 };
-    gpio_config_t in = {
-        .pin_bit_mask = 0,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-    };
-    for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
-        in.pin_bit_mask |= 1ULL << pins[i];
-    }
-    gpio_config(&in);
-    vTaskDelay(pdMS_TO_TICKS(2));
-    printf("  probe(未挂载): clk=%d cmd=%d d0=%d d1=%d d2=%d d3=%d\n",
-           gpio_get_level(BOARD_PIN_TF_CLK),
-           gpio_get_level(BOARD_PIN_TF_CMD),
-           gpio_get_level(BOARD_PIN_TF_D0),
-           gpio_get_level(BOARD_PIN_TF_D1),
-           gpio_get_level(BOARD_PIN_TF_D2),
-           gpio_get_level(BOARD_PIN_TF_D3));
 }
 
 bool app_storage_ok(void)

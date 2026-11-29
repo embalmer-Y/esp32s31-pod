@@ -116,6 +116,22 @@ prov_check_t prov_check_ssid(const char *ssid)
     return PROV_OK;
 }
 
+prov_sec_t prov_sec_from_auth(uint8_t auth)
+{
+    switch (auth) {
+        /* wifi_authmode_t 的数值(与 ESP-IDF 一致): 0 OPEN, 1 WEP, 2 WPA_PSK, 3 WPA2_PSK,
+         * 4 WPA_WPA2_PSK, 5 ENTERPRISE, 6 WPA3_PSK, 7 WPA2_WPA3_PSK, 8 WAPI_PSK, 9 OWE */
+        case 0:  return PROV_SEC_OPEN;
+        case 2:
+        case 3:
+        case 4:
+        case 6:
+        case 7:
+        case 8:  return PROV_SEC_PSK;
+        default: return PROV_SEC_UNSUPPORTED;    /* WEP、企业版、OWE、DPP…首版不支持 */
+    }
+}
+
 prov_check_t prov_check_sec(prov_sec_t sec)
 {
     return (sec == PROV_SEC_UNSUPPORTED) ? PROV_CHK_SEC_UNSUPPORTED : PROV_OK;

@@ -77,6 +77,9 @@ bool prov_logic_is_final(const prov_logic_t *l);
 /* 手输的热点名: 1~32 字节, 不能含 NUL、首尾不能是空白 */
 prov_check_t prov_check_ssid(const char *ssid);
 /* 所选热点的加密方式设备支不支持 */
+/* 扫描结果里的 wifi_authmode_t 数值 → 我们支持的类别(2026-11-29 从 prov_web.c 挪进来, 好做宿主测试) */
+prov_sec_t prov_sec_from_auth(uint8_t auth);
+
 prov_check_t prov_check_sec(prov_sec_t sec);
 /* 密码: 开放网络必须为空; 其余 8~64 字节(63 以内是口令, 64 是十六进制形式的密钥), 不能含 NUL */
 prov_check_t prov_check_pass(prov_sec_t sec, const char *pass);
