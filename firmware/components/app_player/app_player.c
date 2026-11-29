@@ -3,7 +3,7 @@
  *
  * 一个任务(栈在 PSRAM)做完全部:
  *   取地址(请 ncm 任务代取) → 连 CDN(GET; 续播带 Range) → 压缩数据进环形缓冲(PSRAM, 8MB)
- *   → 逐帧解 MP3(minimp3) → 重采样到 48k → 结尾淡出 / 起播淡入 → 推混音器(AUDIO_SRC_NET 音源)
+ *   → 逐帧解 MP3(minimp3) → 重采样到 48k → 淡入淡出(按帧号乘增益) → 推混音器(AUDIO_SRC_NET 音源)
  * 读网络和解码在同一个循环里交替做: 混音器里的 PCM 有空位就解码, 环形缓冲有空位就读网络,
  * 都满了就等几毫秒 —— 下载节奏由 TCP 自己的流控跟着播放速度走, 所以不需要第二个任务。
  * 混音器的音源按"不可阻塞"配(它的阻塞等待中途停不下来), 这里自己看水位、放得下多少写多少。
@@ -12,12 +12,14 @@
  *   ① 请 ncm 任务取下一首的地址 —— 不等它, 这个循环照常解码, 每一圈来看一眼结果;
  *   ② 当前歌收完之后, 把下一首下到同一个环形缓冲里、接在当前歌后面(同一时刻只读一条连接);
  *   ③ 当前歌放完, 解码器直接接着解下一首: 不清缓冲、不重新预填充, 一首接一首没有间断。
- * (初版淡出和预取同时触发; 用户试听后把淡出改成听感上还剩 3 秒才开始, 预取仍是 5 秒。)
  * 环形缓冲里的位置按"累计写入的第几个字节"记: 每首歌是一段, 读的时候不越过当前这一段的段尾,
  * 所以环里同时放着"当前歌的尾巴 + 下一首的开头"也不会串。预取的哪一步失败了就放弃它, 当前歌放完
  * 回到原来"取地址 → 连 CDN → 攒缓冲"的路。
- * 同一个时刻开始淡出: 增益按"这一帧播出的时候歌还剩多久"算(还剩 5 秒是 1, 放完是 0), 所以混音器里
- * 压着的那几秒也带着正确的衰减, 曲线是连续的。
+ * 淡入淡出只有一套(2026-11-29 用户要求统一做): 都是基础库的"按位置走的斜坡"(cube_ramp_t) ——
+ *   贴着音频走的在这里做(位置 = 帧在歌里的序号, 推给混音器之前乘上去): 每首歌出声淡入 0.3 秒;
+ *   听感上还剩 3 秒时开始结尾淡出(增益按帧的序号算, 所以混音器里压着的那几秒也带着正确的衰减, 曲线连续);
+ *   贴着时间走的在混音器里做(位置 = 拍号): 换歌 / 暂停 / 停止时让已经在响的声音淡出 0.15 秒再停(硬切会咔哒)。
+ * (初版: 结尾淡出 5 秒、和预取同时触发, 换歌 / 暂停 / 停止都是立即停; 用户试听后改成现在这样。)
  *
  * 可中止: 循环每一圈都看一眼命令队列; 连接建好之后把读超时压到几百毫秒, 免得一条命令等太久。
  * 续播: 每解一帧记一笔定位点(累计输出帧号 ↔ 文件字节位置); 暂停 / 断线 / 地址过期之后,
@@ -77,8 +79,11 @@ static const char *TAG = "player";
 #define PL_NEXT_LEAD_MS      5000
 #define PL_FADE_MS           3000
 #define PL_FADEIN_MS         300                  /* 每首歌出声时淡入这么久 */
-#define PL_SWITCH_FADE_MS    150                  /* 手动切歌: 正在响的声音由混音器淡出去再停(用户试听后要求, 2026-11-29); 暂停 / 停止仍是立即停 */
 #define PL_FADEIN_FRAMES     ((uint64_t)CONFIG_ESP_POD_MIXER_RATE / 1000 * PL_FADEIN_MS)
+#define PL_FADEOUT_FRAMES    ((uint64_t)CONFIG_ESP_POD_MIXER_RATE / 1000 * PL_FADE_MS)
+/* 让声音停下来(换歌 / 暂停 / 停止): 正在响的音频已经在混音器里了, 由混音器淡出去再停
+ * (用户 2026-11-29 定: 统一做淡入淡出; 时长我定) */
+#define PL_STOP_FADE_MS      150
 #define PL_FADE_TAIL_FRAMES  ((uint64_t)CONFIG_ESP_POD_MIXER_RATE / 1000 * 20)   /* 最后一帧收尾的斜坡 */
 #define PL_FADE_FLOOR_Q15    655                  /* 淡出下限 2%(约 -34 dB): 数据没收完、结尾还没确定时留一点 */
 #define PL_REC_LEAD_MS       5000                 /* 调试: 不预取的模式下自动录音从解码位置还剩这么久开始(和淡出同一个起点: 听感上还剩 8 秒, 录 10 秒正好盖住结尾) */
@@ -141,7 +146,6 @@ static struct {
     uint64_t   rd_abs;
     uint64_t   dec_bytes;              /* 解码器一共吃掉的字节 = 现在在文件的第几个字节 */
     uint64_t   cum_frames;             /* 这一首一共推给混音器的帧数(换歌归零) */
-    uint64_t   stream_frames;          /* 整个播放流里的输出帧号(换歌、续播都不清): 淡入按它算 */
     uint64_t   first_frame;            /* 这一首第一个解出来的帧在文件的第几个字节; PLAYER_NO_POS = 还没有 */
     int64_t    rem_dec_ms;             /* 最近一次估计: 解码位置离这一首的结尾还剩多久(-1 = 算不出来) */
     uint64_t   song_end_frame;         /* 由它换算的"这一首的结尾在第几帧"(0 = 没有估计); 淡出按帧号算, 见 player_logic.h */
@@ -181,8 +185,7 @@ static struct {
 } s_pf;
 static unsigned s_skips;                /* 连着跳过了几首播不了的 */
 static uint32_t s_drain_underruns;      /* 放完一首时混音器必然记的那一次欠载(尾音不足一拍): 不算卡顿, 诊断里扣掉 */
-static player_fade_out_t s_fadeout = { false, 32767 };
-static player_fade_in_t  s_fadein  = { false, 0, 0 };
+static player_fade_t s_fade;          /* 这一首的淡入 / 淡出(位置 = 这一首的输出帧号, 见 player_logic.h) */
 
 static bool     s_want_pause;          /* 播放中收到"暂停": 下一圈循环就办 */
 static bool     s_paused;
@@ -245,15 +248,19 @@ static void source_off(void)
     s_snap.active = false;
 }
 
-/* 手动切歌(点歌 / 下一首 / 上一首)时要关掉正在响的音源: 正在响的那段音频已经在混音器里了, 让混音器
- * 把它淡出去再停(硬切会咔哒), 等够时间再走; 没在出声(暂停中、还没攒够预填充)就直接关 */
+/* 让声音停下来 —— 换歌 / 暂停 / 停止都先走这里: 正在响的音频已经在混音器里了, 由混音器按拍号把它淡出去
+ * (同一条 cube_ramp; 硬切会咔哒), 等够时间再停。没在出声(暂停中、还没攒够预填充)就不等 */
+static void fade_out_playing(void)
+{
+    if (!s_snap.active) return;
+    ESP_LOGI(TAG, "fade: %d 毫秒淡出后停声", PL_STOP_FADE_MS);
+    audio_mixer_source_fade_out(s_src, PL_STOP_FADE_MS);
+    vTaskDelay(pdMS_TO_TICKS(PL_STOP_FADE_MS + 30));
+}
+
 static void source_off_faded(void)
 {
-    if (s_snap.active) {
-        ESP_LOGI(TAG, "switch: %d 毫秒淡出后换歌", PL_SWITCH_FADE_MS);
-        audio_mixer_source_fade_out(s_src, PL_SWITCH_FADE_MS);
-        vTaskDelay(pdMS_TO_TICKS(PL_SWITCH_FADE_MS + 30));
-    }
+    fade_out_playing();
     source_off();
 }
 
@@ -274,9 +281,11 @@ static uint32_t position_ms(void)
     return (uint32_t)(played_frames() * 1000ULL / PL_RATE);
 }
 
-/* 停音源之前先记下已经播出去的帧数(停了之后缓冲被清掉, 就算不出来了) */
+/* 暂停: 声音淡出去, 记下那时的位置(淡出的这 0.15 秒里还在往前播), 再停
+ * (停了之后缓冲被清掉, 就算不出来了) */
 static void source_off_paused(void)
 {
+    fade_out_playing();
     s_snap.paused_frames = played_frames();
     source_off();
 }
@@ -364,8 +373,8 @@ static void song_state_reset(void)
     s_st.song_end_frame = 0;
     s_st.playing_sent = false;
     s_rec_done = false;
-    s_fadeout.on = false;
-    s_fadeout.gain_q15 = 32767;
+    s_fade.out_on = false;                   /* 结尾淡出每首歌重新来 */
+    s_fade.out_gain_q15 = 32767;
     set_cum_frames(0);
     s_snap.paused_frames = 0;
 }
@@ -375,9 +384,8 @@ static bool stream_reset(void)
 {
     cube_ringbuf_reset(s_st.ring);
     s_st.rd_abs = 0;
-    s_st.stream_frames = 0;
     song_state_reset();
-    player_fade_in_begin(&s_fadein, 0, PL_FADEIN_FRAMES);
+    player_fade_in(&s_fade, 0, PL_FADEIN_FRAMES);   /* 新歌出声: 淡入 */
     return s_st.dec != NULL;
 }
 
@@ -398,9 +406,9 @@ static void stream_seek(uint64_t byte_pos, uint64_t frames)
     s_st.prebuf = true;
     s_st.t_first_byte = 0;
     s_st.pending_len = 0;
-    s_fadeout.on = false;
-    s_fadeout.gain_q15 = 32767;
-    player_fade_in_begin(&s_fadein, s_st.stream_frames, PL_FADEIN_FRAMES);
+    s_fade.out_on = false;                   /* 结尾淡出按续播后的位置重新来 */
+    s_fade.out_gain_q15 = 32767;
+    player_fade_in(&s_fade, frames, PL_FADEIN_FRAMES);   /* 续播出声: 同样淡入 */
 }
 
 /* 记下一首的歌单信息、地址 */
@@ -525,28 +533,17 @@ static bool decode_one(size_t *consumed, bool last)
 
     if (s_st.first_frame == PLAYER_NO_POS) s_st.first_frame = pos_before;
 
-    /* 增益 = 淡入 × 淡出, 在这一帧之内是一条斜坡(前后两帧首尾相接, 没有台阶)。
-     * 淡出按"这一帧播出的时候这一首还剩多久"算 —— 用帧在歌里的序号算(player_frame_remain_ms), 不用
-     * "现在的剩余时间减去一帧": 一圈循环里可能一口气解几十帧, 它们播出的时候各不相同 */
-    uint64_t f0 = s_st.stream_frames, f1 = f0 + n;
-    int32_t in0 = player_fade_in_gain(&s_fadein, f0);
-    int32_t in1 = player_fade_in_gain(&s_fadein, f1);
-    int32_t out0 = 32767, out1 = 32767;
-    if (s_fadeout.on) {
-        out0 = s_fadeout.gain_q15;
-        int32_t floor = s_cur.eof ? 0 : PL_FADE_FLOOR_Q15;     /* 收完了结尾就确定了, 才允许降到 0 */
-        out1 = player_fade_out_step(&s_fadeout,
-                                    player_frame_remain_ms(s_st.song_end_frame, frames_before + n, (uint32_t)PL_RATE),
-                                    PL_FADE_MS, floor);
-    }
-    cube_pcm_ramp_gain(s_st.rs_out, n, (in0 * out0) >> 15, (in1 * out1) >> 15);
+    /* 增益 = 淡入 × 淡出(player_fade_gains), 位置是这一帧在歌里的序号 —— 不按写入的时刻: 一圈循环里可能
+     * 一口气解几十帧, 它们播出的时候各不相同。在这一帧之内是一条斜坡(前后两帧首尾相接, 没有台阶) */
+    int32_t g0, g1;
+    player_fade_gains(&s_fade, frames_before, n, &g0, &g1);
+    cube_pcm_ramp_gain(s_st.rs_out, n, g0, g1);
     if (last && n > 0) {
         size_t tail = (n < PL_FADE_TAIL_FRAMES) ? n : (size_t)PL_FADE_TAIL_FRAMES;
-        cube_pcm_ramp_gain(s_st.rs_out + (n - tail) * 2, tail, (in1 * out1) >> 15, 0);
+        cube_pcm_ramp_gain(s_st.rs_out + (n - tail) * 2, tail, g1, 0);   /* 最后一帧: 收一个短尾巴 */
     }
 
     player_anchors_push(&s_st.an, frames_before, pos_before);
-    s_st.stream_frames = f1;
     set_cum_frames(frames_before + n);
     int64_t tr0 = esp_timer_get_time();
     size_t bytes = n * 2 * sizeof(int16_t);
@@ -991,7 +988,7 @@ static void adopt_prefetch(void)
     song_state_reset();
     /* 环里已经有下一首的数据: 够就不等, 不够最多等 PL_PREBUF_WAIT_MS(这时上一首已经放完, 听的人在等) */
     s_st.t_first_byte = now_us();
-    player_fade_in_begin(&s_fadein, s_st.stream_frames, PL_FADEIN_FRAMES);
+    player_fade_in(&s_fade, 0, PL_FADEIN_FRAMES);          /* 接上的这首出声: 同样淡入 */
 
     const ncm_song_info_t *info = app_ncm_lib_song((size_t)s_cur.index);
     {
@@ -1100,8 +1097,12 @@ static void progress_update(void)
         }
         return;
     }
-    if (s_fadeout.on || !player_in_lead_window(s_st.rem_dec_ms, PL_FADE_MS)) return;
-    player_fade_out_begin(&s_fadeout);
+    if (!player_in_lead_window(s_st.rem_dec_ms, PL_FADE_MS)) return;
+    /* 斜坡铺在估计出来的结尾前 PL_FADEOUT_FRAMES 帧上, 每一圈按最新的估计挪; 数据没收完时下限 2%,
+     * 收完了(结尾确定了)才降到 0 */
+    bool first = !s_fade.out_on && s_st.song_end_frame >= PL_FADEOUT_FRAMES;
+    player_fade_out(&s_fade, s_st.song_end_frame, PL_FADEOUT_FRAMES, s_cur.eof ? 0 : PL_FADE_FLOOR_Q15);
+    if (!first) return;
     ESP_LOGI(TAG, "fade: 开始淡出(估计还剩 %" PRId64 " ms, %d ms 降到 0)", s_st.rem_dec_ms, PL_FADE_MS);
     if (s_debug_rec && !s_rec_done) {
         s_rec_done = true;
@@ -1179,7 +1180,7 @@ static int pump(pl_act_t *act, int32_t *next_index)
                          (unsigned)((now - s_st.t_start) / 1000), (unsigned)(s_st.read_us / 1000),
                          (unsigned)s_st.dec_n, (unsigned)s_st.dec_us / 1000,
                          (unsigned)(s_st.dec_n != 0 ? s_st.dec_us / s_st.dec_n : 0),
-                         (unsigned)(s_st.rs_us / 1000), pf_word(s_pf.state), (int)s_fadeout.gain_q15);
+                         (unsigned)(s_st.rs_us / 1000), pf_word(s_pf.state), (int)s_fade.out_gain_q15);
             }
         }
         if (!progressed) vTaskDelay(pdMS_TO_TICKS(5));
@@ -1188,11 +1189,25 @@ static int pump(pl_act_t *act, int32_t *next_index)
 
 /* 播 s_cur 这一首(地址已经在手)。返回 0 = 放完了; 1 = 收到了换歌 / 停止的命令(*act / *next_index);
  * -1 = 网络不行, 放弃。放完时如果中途接上了预取的下一首, s_cur 就是最后播的那一首 */
+/* 收到了换歌 / 停止的命令: 声音淡出去, 回主循环(没在出声就不等) */
+static int stream_acted(void)
+{
+    source_off_faded();
+    return 1;
+}
+
+/* 网络不行, 这一首放不下去了: 立即停(数据已经断了十几秒, 早就没声音了), 回主循环报错 */
+static int stream_failed(void)
+{
+    source_off();
+    return -1;
+}
+
 static int play_stream(pl_act_t *act, int32_t *next_index)
 {
     if (!stream_reset()) {
         ESP_LOGE(TAG, "decoder init failed");
-        return -1;
+        return stream_failed();
     }
     uint64_t from = 0;
     unsigned stalls = 0;
@@ -1202,8 +1217,8 @@ static int play_stream(pl_act_t *act, int32_t *next_index)
             ncm_url_result_t r;
             ESP_LOGI(TAG, "url: stale, refreshing");
             int rc = get_url(s_cur.song_id, &r, act, next_index);
-            if (rc == PLURL_ACTED) return 1;
-            if (rc == PLURL_FAIL || !player_url_usable(&r.url)) return -1;
+            if (rc == PLURL_ACTED) return stream_acted();
+            if (rc == PLURL_FAIL || !player_url_usable(&r.url)) return stream_failed();
             s_cur.url = r.url;
             s_cur.url_at = now_us();
         }
@@ -1214,9 +1229,9 @@ static int play_stream(pl_act_t *act, int32_t *next_index)
                 s_cur.url_at = 0;
                 continue;
             }
-            if (++s_cur.opens > PL_OPEN_MAX) return -1;
+            if (++s_cur.opens > PL_OPEN_MAX) return stream_failed();
             *act = wait_cmd(player_retry_wait_ms(s_cur.opens), next_index);
-            if (*act != PLACT_NONE) return 1;
+            if (*act != PLACT_NONE) return stream_acted();
             continue;
         }
         s_cur.last_data = now_us();
@@ -1233,15 +1248,16 @@ static int play_stream(pl_act_t *act, int32_t *next_index)
                      s_cur.index, s_st.cum_frames * 1000ULL / PL_RATE, (unsigned)s_cur.rx,
                      (unsigned)s_st.bad_frames, (unsigned)uxTaskGetStackHighWaterMark(NULL));
             *act = drain(next_index);
-            source_off();
-            return (*act == PLACT_NONE) ? 0 : 1;
+            if (*act == PLACT_NONE) {
+                source_off();                       /* 自然放完 */
+                return 0;
+            }
+            return stream_acted();                  /* 尾音还没放完就来了换歌 / 停止 */
         case PLR_ACTED:
-            if (*act == PLACT_SWITCH) source_off_faded();   /* 换歌: 淡出去; 停止: 立即停 */
-            else source_off();
-            return 1;
+            return stream_acted();                  /* 换歌 / 停止: 都是淡出去 */
         case PLR_PAUSED:
-            *act = do_pause(next_index);
-            if (*act != PLACT_NONE) return 1;
+            *act = do_pause(next_index);            /* 暂停时声音已经淡出停掉了 */
+            if (*act != PLACT_NONE) return stream_acted();
             from = s_resume_from;                            /* 续播: 从暂停那一刻在播的那一帧重新连 */
             stream_seek(from, s_resume_frames);
             stalls = 0;
@@ -1250,21 +1266,21 @@ static int play_stream(pl_act_t *act, int32_t *next_index)
         default:
             /* 断线: 手里已经收到的数据(pending + 环形缓冲里属于这一首的, 从解码器现在的位置起连续)接着用,
              * 只从它们之后接着下 */
-            if (++stalls > PLAYER_MAX_RETRY) return -1;
+            if (++stalls > PLAYER_MAX_RETRY) return stream_failed();
             from = s_st.dec_bytes + s_st.pending_len + cur_in_ring();
             if (s_cur.url.size > 0 && from >= s_cur.url.size) {            /* 整个文件都到手了: 当作放完 */
                 ESP_LOGI(TAG, "cdn: stalled at end of file, treating as done");
                 *act = drain(next_index);
-                source_off();
-                return (*act == PLACT_NONE) ? 0 : 1;
+                if (*act == PLACT_NONE) {
+                    source_off();
+                    return 0;
+                }
+                return stream_acted();
             }
             ESP_LOGW(TAG, "cdn: resuming at byte %" PRIu64 " (have %u beyond decoder)", from,
                      (unsigned)(from - s_st.dec_bytes));
             *act = wait_cmd(player_retry_wait_ms(stalls), next_index);
-            if (*act != PLACT_NONE) {
-                source_off();
-                return 1;
-            }
+            if (*act != PLACT_NONE) return stream_acted();
             continue;
         }
     }
@@ -1524,7 +1540,7 @@ void app_player_diag(app_player_diag_t *out)
     out->read_max = s_st.read_max;
     /* 预取与淡出(2026-11-29) */
     out->rem_ms = (int32_t)s_st.rem_dec_ms;
-    out->fade_q15 = s_fadeout.gain_q15;
+    out->fade_q15 = s_fade.out_on ? s_fade.out_gain_q15 : 32767;
     out->file_size = s_cur.url.size;
     out->pf_state = (uint8_t)s_pf.state;
     out->pf_index = s_pf.touched ? s_pf.seg.index : -1;

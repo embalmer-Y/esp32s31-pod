@@ -38,8 +38,7 @@ struct audio_source {
     bool active;
     uint32_t underruns;      /* 出声期间断粮的次数 */
     volatile int fade_req_ms;   /* 使用方写: 请在这么多毫秒内淡出后停掉(见 audio_mixer_source_fade_out); 混音任务读到后清零 */
-    int fade_left;           /* 淡出还剩几拍; 0 = 没在淡出(只有混音任务改) */
-    int fade_total;
+    cube_fade_t fade;        /* 淡出: 位置 = 拍号(贴着时间走); 没在淡出时增益是满的(只有混音任务改) */
     cube_ringbuf_handle_t rb;
     audio_source_handle_t next;
 };
@@ -144,7 +143,7 @@ size_t audio_mixer_source_write(audio_source_handle_t src,
 static void source_stop(struct audio_source *s)
 {
     s->active = false;
-    s->fade_left = 0;
+    cube_fade_cancel(&s->fade);
     cube_ringbuf_reset(s->rb);
     s->gating = (s->prefill_bytes > 0);
     s->gating_full = true;
@@ -158,7 +157,7 @@ void audio_mixer_set_source_active(audio_source_handle_t src, bool active)
         return;
     }
     src->fade_req_ms = 0;                   /* 上一回没来得及办的请求作废 */
-    src->fade_left = 0;
+    cube_fade_cancel(&src->fade);
     src->active = true;
     src->gating = (src->prefill_bytes > 0); /* 重新激活需再次预填充 */
     src->gating_full = true;
@@ -245,11 +244,10 @@ static void mixer_tick(void)
     for (struct audio_source *s = snap; s != NULL; s = s->next) {
         if (!s->active) continue;
         if (s->fade_req_ms > 0) {
-            /* 使用方要这个音源淡出后停掉: 按拍数铺一条斜坡(至少一拍) */
+            /* 使用方要这个音源淡出后停掉: 从这一拍起铺一条斜坡(至少一拍), 1 → 0 */
             int beats = s->fade_req_ms / MIX_FRAME_MS;
             s->fade_req_ms = 0;
-            s->fade_total = (beats < 1) ? 1 : beats;
-            s->fade_left = s->fade_total;
+            cube_fade_start(&s->fade, s_tick_count, (uint64_t)beats);
         }
         size_t gate_need = s->gating_full ? s->prefill_bytes
                            : (s->prefill_bytes / 4 > frame_bytes * 2 ? s->prefill_bytes / 4
@@ -264,7 +262,7 @@ static void mixer_tick(void)
             }
         }
         size_t got = cube_ringbuf_read(s->rb, s_tmp, frame_bytes);
-        if (got < frame_bytes && s->fade_left > 0) {
+        if (got < frame_bytes && cube_fade_active(&s->fade)) {
             source_stop(s);                  /* 正在淡出, 数据先没了: 直接停, 不算断粮 */
             continue;
         }
@@ -281,12 +279,13 @@ static void mixer_tick(void)
             }
             continue;
         }
-        if (s->fade_left > 0) {
-            /* 淡出: 这一拍的增益从 fade_left/fade_total 线性变到 (fade_left-1)/fade_total
-             * (第一拍从 1 开始, 最后一拍到 0); 这一拍照常累加输出, 输出完就停 */
-            cube_pcm_ramp_gain(s_tmp, (size_t)frames, cube_ramp_step_q15(s->fade_left, s->fade_total),
-                               cube_ramp_step_q15(s->fade_left - 1, s->fade_total));
-            if (--s->fade_left == 0) {
+        if (cube_fade_active(&s->fade)) {
+            /* 淡出: 把现在的拍号报给 cube_fade, 拿回这一拍的斜坡(第一拍从 1 开始, 最后一拍到 0);
+             * 这一拍照常累加输出, 它说是最后一拍就停 */
+            int32_t g0, g1;
+            bool more = cube_fade_beat(&s->fade, s_tick_count, &g0, &g1);
+            cube_pcm_ramp_gain(s_tmp, (size_t)frames, g0, g1);
+            if (!more) {
                 source_stop(s);
             }
         }

@@ -17,6 +17,8 @@
 #include <math.h>
 #include <string.h>
 
+#include <stdbool.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -52,6 +54,11 @@ static void fill_frame(int16_t *pcm, int frames, uint32_t *phase, uint32_t step,
 
 esp_err_t audio_test_tone(int hz, int ms, int vol)
 {
+    return audio_test_tone_fade(hz, ms, vol, -1, 0);
+}
+
+esp_err_t audio_test_tone_fade(int hz, int ms, int vol, int fade_at_ms, int fade_ms)
+{
     if (hz < 20) hz = 20;
     if (hz > 8000) hz = 8000;
     if (ms < 50) ms = 50;
@@ -79,16 +86,24 @@ esp_err_t audio_test_tone(int hz, int ms, int vol)
     audio_mixer_set_source_active(s_tone, true);
 
     const int total_frames = ms / 10;
+    /* 淡出: 放到第 fade_at 帧时把音源交给混音器淡出(1 → 0 后自动停), 这里就不再生成了 */
+    bool fading = (fade_at_ms >= 0 && fade_at_ms < ms - 50);
+    int fade_at = fading ? (fade_at_ms / 10) : total_frames;
+    int fade_ms_c = (fade_ms < 10) ? 10 : fade_ms;
     uint32_t step = (uint32_t)(((uint64_t)hz << 32) / (uint64_t)CONFIG_ESP_POD_MIXER_RATE);
     uint32_t phase = 0;
     int16_t pcm[TONE_FRAME_FRAMES * 2];            /* 1920B, 在调用方(CLI 8KB)栈上 */
     int64_t t0 = esp_timer_get_time();
 
     for (int f = 0; f < total_frames; f++) {
+        if (fading && f >= fade_at) {
+            audio_mixer_source_fade_out(s_tone, fade_ms_c);
+            break;
+        }
         int32_t g = 32767;
         if (f < TONE_RAMP_FRAMES) {
             g = 32767 * (f + 1) / (TONE_RAMP_FRAMES + 1);          /* 1/3, 2/3 */
-        } else if (f >= total_frames - TONE_RAMP_FRAMES) {
+        } else if (!fading && f >= total_frames - TONE_RAMP_FRAMES) {
             g = 32767 * (total_frames - f) / (TONE_RAMP_FRAMES + 1); /* 2/3, 1/3 */
         }
         fill_frame(pcm, TONE_FRAME_FRAMES, &phase, step, g);
@@ -103,11 +118,16 @@ esp_err_t audio_test_tone(int hz, int ms, int vol)
         vTaskDelay(pdMS_TO_TICKS(10));
         waited += 10;
     }
-    vTaskDelay(pdMS_TO_TICKS(40));
+    if (fading) {
+        vTaskDelay(pdMS_TO_TICKS(fade_ms_c + 60));      /* 等混音器把淡出走完(它会自己停掉音源) */
+        waited = -1;
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
 
     audio_mixer_set_source_active(s_tone, false);
     audio_mixer_set_master_volume(saved_vol);
-    ESP_LOGI(TAG, "done: %dHz %dms vol=%d, wall=%lld ms, drain wait=%d ms", hz, ms, vol,
-             (long long)((esp_timer_get_time() - t0) / 1000), waited);
+    ESP_LOGI(TAG, "done: %dHz %dms vol=%d%s, wall=%lld ms, drain wait=%d ms", hz, ms, vol,
+             fading ? " (faded out)" : "", (long long)((esp_timer_get_time() - t0) / 1000), waited);
     return ESP_OK;
 }

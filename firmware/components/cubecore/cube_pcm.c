@@ -1,5 +1,5 @@
 /*
- * cube_pcm.c —— PCM 小工具(说明见 cube_pcm.h)
+ * cube_pcm.c —— PCM 小工具: 增益斜坡(说明见 cube_pcm.h)
  */
 #include "cube_pcm.h"
 
@@ -26,4 +26,22 @@ void cube_pcm_ramp_gain(int16_t *pcm, size_t frames, int32_t g_from, int32_t g_t
             p[1] = (int16_t)(((int32_t)p[1] * g) >> 15);
         }
     }
+}
+
+void cube_ramp_set(cube_ramp_t *r, uint64_t start, uint64_t len, int32_t from_q15, int32_t to_q15)
+{
+    if (r == NULL) return;
+    r->start = start;
+    r->len = len;
+    r->from_q15 = from_q15;
+    r->to_q15 = to_q15;
+}
+
+int32_t cube_ramp_at(const cube_ramp_t *r, uint64_t pos)
+{
+    if (r == NULL || r->len == 0) return 32767;     /* 这条斜坡不存在(全零的结构体也算): 不衰减 */
+    if (pos <= r->start) return r->from_q15;
+    uint64_t e = pos - r->start;
+    if (e >= r->len) return r->to_q15;
+    return r->from_q15 + (int32_t)(((int64_t)(r->to_q15 - r->from_q15) * (int64_t)e) / (int64_t)r->len);
 }

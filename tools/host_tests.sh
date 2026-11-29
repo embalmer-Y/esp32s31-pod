@@ -71,7 +71,8 @@ run test_cube_pcm /tmp/esp-pod-test_cube_pcm -I "$C/cubecore/include" \
 
 echo "== 播放器判定逻辑( app_player/player_logic.c ) =="
 run test_player_logic /tmp/esp-pod-test_player_logic -I "$C/app_player/include" -I "$C/app_ncm/include" \
-    "$C/app_player/test/test_player_logic.c" "$C/app_player/player_logic.c"
+    -I "$C/cubecore/include" \
+    "$C/app_player/test/test_player_logic.c" "$C/app_player/player_logic.c" "$C/cubecore/cube_pcm.c"
 
 echo "== 二维码编码库( qrcodegen, vendored ) =="
 QRDIR=/tmp/esp-pod-qr

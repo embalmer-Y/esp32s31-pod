@@ -5,17 +5,19 @@
  *   gcc -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
  *       -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter \
  *       -I firmware/components/app_player/include -I firmware/components/app_ncm/include \
+ *       -I firmware/components/cubecore/include \
  *       -o /tmp/test_player_logic \
  *       firmware/components/app_player/test/test_player_logic.c \
- *       firmware/components/app_player/player_logic.c \
+ *       firmware/components/app_player/player_logic.c firmware/components/cubecore/cube_pcm.c \
  *   && /tmp/test_player_logic
  *
  * 覆盖: 取到的地址能不能播(mp3 / 没写格式 / FLAC / 没地址 / 试听片段)、下一首(列表循环、
  * 无效序号、空表)、上一首(回到开头 / 上一首 / 边界 / 循环 / 空表)、连着跳过的上限、重试等待、
  * 地址过期判定(含边界、没给有效期)、续播定位点(空、各处查询、环形覆盖后的行为)、已播帧数、
  * Range 请求头; 2026-11-29 加: 还剩多久怎么估(按字节折算 / 标签修正 / 按歌曲时长 / 算不出来 / 大数)、
- * 提前量的边界、预取时播不了怎么往后找(循环 / 上限 / 只有一首)、结尾淡出(线性 / 只降不升 / 下限)、
- * 起播淡入、结尾帧号。(给 PCM 乘斜坡增益的测试在 cubecore/test/test_cube_pcm.c。)
+ * 提前量的边界、预取时播不了怎么往后找(循环 / 上限 / 只有一首)、淡入淡出(同一条 cube_ramp: 淡入 / 结尾淡出 /
+ * 只降不升 / 下限 / 没有估计 / 相乘 / 一圈连解多帧)、结尾帧号。(斜坡本身和乘到 PCM 上的测试在
+ * cubecore/test/test_cube_pcm.c。)
  */
 #include <stdio.h>
 #include <string.h>
@@ -266,38 +268,106 @@ static void test_prefetch_next(void)
     CHECK(!player_prefetch_next(&t, -1, 0, 0) && t == 0, "空歌单: 假, 序号不动");
 }
 
-static void test_fade_out(void)
+static void test_fade(void)
 {
-    const uint32_t lead = 5000;
-    player_fade_out_t f = { false, 32767 };
-    CHECK(player_fade_out_step(&f, 100, lead, 0) == 32767, "没开始: 一直不衰减");
-    CHECK(player_fade_out_step(NULL, 100, lead, 0) == 32767, "NULL: 不衰减");
-    player_fade_out_begin(NULL);
+    player_fade_t f;
+    int32_t g0, g1;
 
-    player_fade_out_begin(&f);
-    CHECK(f.on && f.gain_q15 == 32767, "开始: 满增益");
-    CHECK(player_fade_out_step(&f, 5000, lead, 0) == 32767, "还剩 5 秒: 不衰减");
-    CHECK(player_fade_out_step(&f, 2500, lead, 0) == 16384, "还剩 2.5 秒: 一半");
-    CHECK(player_fade_out_step(&f, 0, lead, 0) == 0, "放完: 0");
-    CHECK(player_fade_out_step(&f, -1, lead, 0) == 0, "算不出来(已开始): 按 0");
+    /* 初值(全零): 不衰减 */
+    memset(&f, 0, sizeof(f));
+    player_fade_gains(&f, 100, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767, "没设淡入淡出: 不衰减");
+    player_fade_gains(NULL, 100, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767, "NULL: 不衰减");
+    player_fade_gains(&f, 100, 1254, NULL, NULL);
+    player_fade_in(NULL, 0, 14400);
+    player_fade_out(NULL, 0, 0, 0);
 
-    player_fade_out_begin(&f);
-    CHECK(player_fade_out_step(&f, 1000, lead, 0) == 6553, "还剩 1 秒: 20%");
-    CHECK(player_fade_out_step(&f, 4000, lead, 0) == 6553, "剩余时间估多了(歌比想的长): 停在原地, 不回升");
-    CHECK(player_fade_out_step(&f, 3000, lead, 0) == 6553, "还是比开始时高: 继续停");
-    CHECK(player_fade_out_step(&f, 500, lead, 0) == 3277, "降到比当前低了: 跟着降");
-    CHECK(player_fade_out_step(&f, 0, 0, 0) == 0, "lead 为 0(防御): 放完就是 0");
+    /* 淡入: 从第 1000 帧起 14,400 帧(300 毫秒)之内 0 → 1 */
+    player_fade_in(&f, 1000, 14400);
+    player_fade_gains(&f, 999, 1, &g0, &g1);
+    CHECK(g0 == 0, "淡入起点之前: 0");
+    player_fade_gains(&f, 1000, 1254, &g0, &g1);
+    CHECK(g0 == 0 && g1 > 0 && g1 < 3000, "淡入起点: 0, 一帧之后升了一点");
+    player_fade_gains(&f, 1000 + 7200, 1254, &g0, &g1);
+    CHECK(g0 == 16383 && g1 > 16383, "淡入一半: 一半");
+    player_fade_gains(&f, 1000 + 14400, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767, "淡入结束: 不衰减");
+    player_fade_in(&f, 5000, 0);
+    player_fade_gains(&f, 5000, 1254, &g0, &g1);
+    CHECK(g0 == 32767, "淡入长度为 0: 等于没开");
 
-    player_fade_out_begin(&f);
-    CHECK(player_fade_out_step(&f, 100, lead, 655) == 655, "数据没收完: 停在下限(2%)");
-    CHECK(player_fade_out_step(&f, 0, lead, 655) == 655, "估计说放完了, 但结尾没确定: 仍是下限");
-    CHECK(player_fade_out_step(&f, 0, lead, 0) == 0, "收完了(下限 0): 降到 0");
-    CHECK(player_fade_out_step(&f, 4000, lead, 0) == 0, "已经到 0: 不回升");
-    player_fade_out_begin(&f);
-    CHECK(player_fade_out_step(&f, 2500, lead, -5) == 16384, "下限为负(防御): 当 0");
+    /* 结尾淡出: 结尾在第 960,000 帧, 斜坡 144,000 帧(3 秒), 下限 0 */
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 960000, 144000, 0);
+    player_fade_gains(&f, 720000, 96000, &g0, &g1);          /* 一口气 2 秒: 斜坡起点之前, 再到起点 */
+    CHECK(g0 == 32767 && g1 == 32767, "斜坡起点之前: 还是 1");
+    player_fade_gains(&f, 816000, 72000, &g0, &g1);          /* 接着 1.5 秒: 起点到一半 */
+    CHECK(g0 == 32767 && g1 == 16384, "这一段起点 = 上一段终点; 一半处是 16384");
+    player_fade_gains(&f, 888000, 1254, &g0, &g1);           /* 接着一帧: 从一半斜着往下 */
+    CHECK(g0 == 16384 && g1 < g0 && g1 > g0 - 300, "连着解: 这一段从上一段的终点接着往下降");
+    player_fade_gains(&f, 889254, 70746, &g0, &g1);          /* 接着解到结尾 */
+    CHECK(g1 == 0, "结尾: 0");
+    player_fade_gains(&f, 960000, 1254, &g0, &g1);
+    CHECK(g0 == 0 && g1 == 0, "过了结尾: 0");
 
-    CHECK(!player_in_lead_window(6000, lead), "还剩 6 秒: 不该开始淡出");
-    CHECK(player_in_lead_window(5000, lead), "还剩 5 秒: 该开始了");
+    /* 只降不升: 结尾的估计往后挪了(歌比想的长), 增益停在原地; 往前挪了, 跟着降 */
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 960000, 144000, 0);
+    player_fade_gains(&f, 888000, 1254, &g0, &g1);
+    int32_t low = g1;
+    CHECK(low > 16000 && low < 16500, "先降到一半左右");
+    player_fade_out(&f, 990000, 144000, 0);
+    player_fade_gains(&f, 900000, 1254, &g0, &g1);
+    CHECK(g0 == low && g1 == low, "估计往后挪: 停在原地, 不回升");
+    player_fade_gains(&f, 1000, 1254, &g0, &g1);
+    CHECK(g0 == low && g1 == low, "帧号倒着来(防御): 也不回升");
+    player_fade_out(&f, 940000, 144000, 0);
+    player_fade_gains(&f, 900000, 1254, &g0, &g1);
+    CHECK(g0 == low && g1 < low, "估计往前挪: 跟着降");
+
+    /* 下限: 数据没收完时留 2%, 收完了才到 0 */
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 960000, 144000, 655);
+    player_fade_gains(&f, 816000, 144000, &g0, &g1);         /* 一口气解到结尾 */
+    CHECK(g0 == 32767 && g1 == 655, "数据没收完: 到结尾只降到下限(2%)");
+    player_fade_gains(&f, 960000, 1254, &g0, &g1);
+    CHECK(g0 == 655 && g1 == 655, "过了结尾: 停在下限");
+    player_fade_out(&f, 960000, 144000, 0);
+    player_fade_gains(&f, 960000, 1254, &g0, &g1);
+    CHECK(g1 == 0, "收完了(下限 0): 降到 0");
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 960000, 144000, -5);
+    player_fade_gains(&f, 960000, 1254, &g0, &g1);
+    CHECK(g1 == 0, "下限为负(防御): 当 0");
+
+    /* 没有估计(结尾帧号 0)/ 歌比斜坡还短: 不淡出; 淡出过后取消, 增益回到 1 */
+    player_fade_out(&f, 0, 144000, 0);
+    player_fade_gains(&f, 1000, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767, "结尾帧号是 0(没有估计): 不淡出");
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 100000, 144000, 0);
+    player_fade_gains(&f, 1000, 1254, &g0, &g1);
+    CHECK(g0 == 32767, "结尾比斜坡起点还靠前(歌太短): 不淡出");
+    player_fade_out(&f, 960000, 0, 0);
+    player_fade_gains(&f, 1000, 1254, &g0, &g1);
+    CHECK(g0 == 32767, "斜坡长度为 0: 不淡出");
+
+    /* 淡入 × 淡出同时: 各算各的, 相乘 */
+    memset(&f, 0, sizeof(f));
+    player_fade_in(&f, 0, 4800);
+    player_fade_out(&f, 9600, 4800, 0);
+    player_fade_gains(&f, 2400, 4800, &g0, &g1);
+    CHECK(g0 == 16383 && g1 == 16384, "淡入的一半 × 1 = 16383; 1 × 淡出的一半 = 16384");
+    player_fade_gains(&f, 0, 4800, &g0, &g1);
+    CHECK(g0 == 0, "起点: 淡入是 0");
+
+    /* 一圈里连着解 40 帧: 终点的增益按 40 帧之后算, 不是只减一帧 */
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, 960000, 144000, 0);
+    player_fade_gains(&f, 816000, 40 * 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == cube_ramp_at(&f.out, 816000 + 50160) && g1 > 21000 && g1 < 21700,
+          "连着 40 帧: 终点增益 = 斜坡上 40 帧之后那一点(约 1 − 40 × 26 毫秒 / 3 秒)");
 }
 
 static void test_end_frame(void)
@@ -305,39 +375,19 @@ static void test_end_frame(void)
     /* 解到第 720,000 帧(15 秒), 估计还剩 5,000 毫秒: 结尾在第 960,000 帧 */
     uint64_t end = player_song_end_frame(720000, 5000, 48000);
     CHECK(end == 960000, "结尾帧号 = 当前帧 + 剩余毫秒 × 48");
-    CHECK(player_frame_remain_ms(end, 720000, 48000) == 5000, "现在这一帧: 还剩 5,000 毫秒");
-    CHECK(player_frame_remain_ms(end, 720000 + 1254, 48000) == 4973, "一帧(1254 帧 = 26.125 毫秒)之后: 还剩 4,973 毫秒");
-    CHECK(player_frame_remain_ms(end, 960000 - 480, 48000) == 10, "结尾前 10 毫秒");
-    CHECK(player_frame_remain_ms(end, 960000, 48000) == 0, "结尾那一帧: 0");
-    CHECK(player_frame_remain_ms(end, 970000, 48000) == 0, "过了结尾: 0(不是负数)");
     CHECK(player_song_end_frame(720000, 0, 48000) == 0 && player_song_end_frame(720000, -1, 48000) == 0,
           "没有估计(0 / 负数): 结尾帧号是 0");
-    CHECK(player_frame_remain_ms(0, 720000, 48000) == 0, "没有结尾帧号: 0");
-    /* 同一圈里连着解 40 帧: 每一帧的剩余时间都要各减各的 */
-    uint64_t f = 720000;
-    int64_t first = player_frame_remain_ms(end, f, 48000), last = first;
-    for (int i = 0; i < 40; i++) { f += 1254; last = player_frame_remain_ms(end, f, 48000); }
-    CHECK(first - last == 1045, "连解 40 帧(每帧 1254 帧 = 26.125 毫秒): 剩余时间少了 40 × 26.125 = 1,045 毫秒");
-}
-
-static void test_fade_in(void)
-{
-    const uint64_t len = 48 * 300;                  /* 300 毫秒 */
-    player_fade_in_t fi = { false, 0, 0 };
-    CHECK(player_fade_in_gain(&fi, 12345) == 32767, "没开: 不衰减");
-    CHECK(player_fade_in_gain(NULL, 1) == 32767, "NULL: 不衰减");
-    player_fade_in_begin(NULL, 0, len);
-
-    player_fade_in_begin(&fi, 1000, len);
-    CHECK(fi.on, "开了");
-    CHECK(player_fade_in_gain(&fi, 999) == 0, "起点之前: 0");
-    CHECK(player_fade_in_gain(&fi, 1000) == 0, "起点: 0");
-    CHECK(player_fade_in_gain(&fi, 1000 + len / 2) == 16383, "一半: 一半");
-    CHECK(player_fade_in_gain(&fi, 1000 + len - 1) < 32767, "最后一帧: 还差一点");
-    CHECK(player_fade_in_gain(&fi, 1000 + len) == 32767, "斜坡之后: 不衰减");
-
-    player_fade_in_begin(&fi, 1000, 0);
-    CHECK(!fi.on && player_fade_in_gain(&fi, 1000) == 32767, "长度为 0: 等于没开");
+    CHECK(player_song_end_frame(720000, 5000, 999) == 0, "采样率不到 1000(防御): 0");
+    /* 用它铺斜坡: 第 720,000 帧播出时还剩 5,000 毫秒 → 增益 1; 结尾那一帧 → 0 */
+    player_fade_t f;
+    memset(&f, 0, sizeof(f));
+    player_fade_out(&f, end, 144000, 0);
+    int32_t g0, g1;
+    player_fade_gains(&f, 720000, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767, "斜坡起点之前(现在这一帧): 还是 1");
+    player_fade_gains(&f, 816000, 1254, &g0, &g1);
+    CHECK(g0 == 32767 && g1 == 32767 - (int32_t)((int64_t)32767 * 1254 / 144000),
+          "斜坡起点是 1, 一帧(1254 帧)之后按比例降了一点");
 }
 
 int main(void)
@@ -354,9 +404,8 @@ int main(void)
     printf("  还剩多久 / 提前量 / 预取推进\n"); test_remaining(); n++;
     test_lead_window();
     test_prefetch_next();
-    printf("  结尾淡出 / 起播淡入 / 乘增益\n"); test_fade_out(); n++;
+    printf("  淡入淡出\n"); test_fade(); n++;
     test_end_frame();
-    test_fade_in();
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

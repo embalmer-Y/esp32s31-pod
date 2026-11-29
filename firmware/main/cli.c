@@ -13,6 +13,7 @@
  *   key                             底部按键状态
  *   tp | tplog <0|1>                读一拍触摸(原始坐标+屏幕坐标) | 触摸边沿日志开关
  *   tone [Hz] [ms] [音量%]          耳机测试音(走完整播放链路; 默认 440 2000 30)
+ *                                  末尾加 "fade <第几ms> <淡出ms>": 放到那儿时由混音器淡出后停(核对停声淡出, 不联网)
  *   audio | dac                     音频链路状态 | 读 DAC 寄存器
  *   vol <0-100> | bl <0-100>        音量 | 亮度(持 LVGL 锁)
  *   disp ...                        显示直写排查(main/display_debug.c)
@@ -223,19 +224,25 @@ static void cmd_tplog(char *arg)
 
 static void cmd_tone(char *arg)
 {
-    int hz = 440, ms = 2000, vol = 30;
-    char a[16] = "", b[16] = "", c[16] = "";
-    int n = arg != NULL ? sscanf(arg, "%15s %15s %15s", a, b, c) : 0;
+    int hz = 440, ms = 2000, vol = 30, fade_at = -1, fade_ms = 0;
+    char a[16] = "", b[16] = "", c[16] = "", d[16] = "", e[16] = "", f[16] = "";
+    int n = arg != NULL ? sscanf(arg, "%15s %15s %15s %15s %15s %15s", a, b, c, d, e, f) : 0;
     if (n >= 1) hz = atoi(a);
     if (n >= 2) ms = atoi(b);
     if (n >= 3) vol = atoi(c);
+    if (n >= 6 && strcmp(d, "fade") == 0) {         /* tone 440 4000 30 fade 2000 150: 放到第 2000ms 时淡出 150ms 后停 */
+        fade_at = atoi(e);
+        fade_ms = atoi(f);
+    }
     if (hz <= 0 || ms <= 0 || vol < 0) {
         printf("  用法: tone [Hz 20-8000] [ms 50-10000] [音量%% 0-100](默认 440 2000 30)\n");
+        printf("        tone <Hz> <ms> <音量> fade <第几毫秒> <淡出毫秒>   放到那一毫秒时让混音器把这个音淡出后停(核对\"让声音停下来\"的淡出)\n");
         return;
     }
-    printf("  tone: %dHz %dms vol=%d%% —— 请戴耳机听\n", hz, ms, vol);
+    printf("  tone: %dHz %dms vol=%d%%%s —— 请戴耳机听\n", hz, ms, vol,
+           fade_at >= 0 ? "(放到指定处淡出)" : "");
     fflush(stdout);
-    esp_err_t err = audio_test_tone(hz, ms, vol);
+    esp_err_t err = audio_test_tone_fade(hz, ms, vol, fade_at, fade_ms);
     printf("  tone: %s\n", esp_err_to_name(err));
 }
 
@@ -1158,6 +1165,7 @@ static void handle_line(char *line)
                "  key            底部按键状态\n"
                "  tp             读一拍触摸(原始坐标+屏幕坐标) | tplog <0|1> 触摸边沿日志开关\n"
                "  tone [Hz] [ms] [音量%%]   耳机测试音(默认 440 2000 30; 第一次用小音量)\n"
+               "                             末尾加 fade <第几ms> <淡出ms>: 放到那儿时由混音器淡出后停(不联网, 核对停声淡出)\n"
                "  audio          音频链路状态 | dac 读 DAC 寄存器 | vol <0-100> 音量\n"
                "  bl <0-100>     亮度 | disp ... 显示直写排查(bars/solid/bl/off/on/cmd/ui)\n"
                "  ls [目录]      SD 卡目录 | sdretry 重挂载 | sdprobe 自检 | sdrd <文件> [次数] 测速\n"

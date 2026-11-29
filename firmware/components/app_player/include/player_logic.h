@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cube_pcm.h"            /* cube_ramp_t */
 #include "ncm_resp.h"            /* ncm_song_url_t */
 
 #ifdef __cplusplus
@@ -106,46 +107,38 @@ bool player_in_lead_window(int64_t remain_ms, uint32_t lead_ms);
  * 返回 false = 不用再找了 —— 连着跳过到上限 / 没有歌 / 绕一圈回到正在播的这首(歌单里只有它) */
 bool player_prefetch_next(int32_t *target, int32_t cur, uint32_t count, unsigned consecutive_skips);
 
-/* ---- 结尾淡出 ----
- * 增益随"这一帧播出的时候歌还剩多久"走: 还剩 lead_ms 时是 1, 放完时是 0, 中间线性。只降不升 —— 剩余时间
- * 估得不准时增益停在原地等, 不会歌没放完就没声; floor_q15 是下限(数据没收完、结尾还没确定时留一点点,
- * 确定是最后一帧了再由调用方收尾)。增益是 Q15(32767 = 不衰减)。什么时候开始: 解码位置的剩余时间进了
- * player_in_lead_window(那时写下去的帧播出时正好还剩 lead_ms) */
+/* ---- 淡入淡出(推给混音器之前, 乘在写入的 PCM 上; 位置 = 输出帧号, 贴着音频走) ----
+ * 两条斜坡都是 cubecore 的 cube_ramp_t, 相乘就是每一帧的总增益:
+ *   in  —— 起播淡入: 从出声的第一帧起 fade_in 帧之内 0 → 1;
+ *   out —— 歌的结尾淡出: 铺在 [结尾帧号 − len, 结尾帧号] 上, 1 → 下限。结尾帧号是估出来的, 每一圈都在更新,
+ *          斜坡跟着挪; 增益只降不升(估得不准时停在原地等, 不会歌没放完就没声)。下限: 数据没收完、结尾
+ *          还没确定时留一点点, 确定是最后一帧了再由调用方收尾。
+ * "让声音停下来"(换歌 / 暂停 / 停止)的淡出不在这里 —— 那时音频已经在混音器里了, 由混音器按拍号做
+ * (audio_mixer_source_fade_out), 用的也是 cube_ramp_t。 */
 typedef struct {
-    bool    on;
-    int32_t gain_q15;          /* 到现在这一帧末尾为止的增益 */
-} player_fade_out_t;
+    cube_ramp_t in;            /* len == 0 = 不淡入 */
+    bool        out_on;
+    int32_t     out_gain_q15;  /* 到现在为止淡出的增益(只降不升) */
+    cube_ramp_t out;
+} player_fade_t;
 
-void player_fade_out_begin(player_fade_out_t *f);
+/* 每首歌出声时(新歌 / 续播 / 接上下一首)调一次: 从 now_frame 帧起 len_frames 帧之内从 0 升到 1 */
+void player_fade_in(player_fade_t *f, uint64_t now_frame, uint64_t len_frames);
+/* 歌的结尾淡出: 结尾大约在 song_end_frame 帧(0 = 没有估计 → 不淡出), 斜坡长 len_frames 帧, 降到 floor_q15。
+ * 每一圈都用最新的估计调一次 */
+void player_fade_out(player_fade_t *f, uint64_t song_end_frame, uint64_t len_frames, int32_t floor_q15);
+/* 从第 frame0 帧起(共 frames 帧)这一段 PCM 的总增益: *g0 是这一帧起点的, *g1 是这一帧之后(下一帧起点)的;
+ * 都是 32767 就是不衰减。调用方用 cube_pcm_ramp_gain(pcm, frames, g0, g1) 乘上去 —— 前后两帧首尾相接 */
+void player_fade_gains(player_fade_t *f, uint64_t frame0, uint64_t frames, int32_t *g0, int32_t *g1);
 
-/* 淡出的增益按"这一帧在歌里的序号"算, 不按写入的时刻 —— 一圈循环里可能一口气解几十帧(网络慢、混音器
- * 腾出了空间), 它们各自的播出时刻不同, 增益必须各算各的:
- *   结尾帧号 = 现在解到第 dec_frame 帧 + 估计还剩 remain_ms 毫秒 × 每毫秒的帧数(remain_ms <= 0 = 没有估计, 回 0);
- *   第 frame 帧播出时还剩多久 = (结尾帧号 − frame) 换算成毫秒(过了结尾 = 0)。 */
+/* 结尾帧号 = 现在解到第 dec_frame 帧 + 估计还剩 remain_ms 毫秒 × 每毫秒的帧数(remain_ms <= 0 = 没有估计, 回 0)。
+ * 淡出的增益按帧在歌里的序号算, 不按写入的时刻 —— 一圈循环里可能一口气解几十帧(网络慢、混音器腾出了空间),
+ * 它们各自的播出时刻不同, 增益必须各算各的 */
 static inline uint64_t player_song_end_frame(uint64_t dec_frame, int64_t remain_ms, uint32_t rate_hz)
 {
     if (remain_ms <= 0 || rate_hz < 1000) return 0;
     return dec_frame + (uint64_t)remain_ms * (rate_hz / 1000u);
 }
-static inline int64_t player_frame_remain_ms(uint64_t song_end_frame, uint64_t frame, uint32_t rate_hz)
-{
-    if (song_end_frame == 0 || rate_hz == 0 || frame >= song_end_frame) return 0;
-    return (int64_t)((song_end_frame - frame) * 1000u / rate_hz);
-}
-/* 推进到"播出时还剩 remain_ms"的那一帧, 返回这一帧之后该到的增益(没开始时一直是 32767) */
-int32_t player_fade_out_step(player_fade_out_t *f, int64_t remain_ms, uint32_t lead_ms, int32_t floor_q15);
-
-/* ---- 起播淡入 ----
- * 从第 start_frame 帧起, len_frames 帧之内从 0 升到 1(采样率同输出的 48k, 按输出帧号算) */
-typedef struct {
-    bool     on;
-    uint64_t start_frame;
-    uint64_t len_frames;
-} player_fade_in_t;
-
-void player_fade_in_begin(player_fade_in_t *f, uint64_t now_frame, uint64_t len_frames);
-/* 第 frame 帧的增益(Q15); 没开 = 32767 */
-int32_t player_fade_in_gain(const player_fade_in_t *f, uint64_t frame);
 
 /* 给 PCM 乘斜坡增益在 cubecore 的 cube_pcm_ramp_gain(cube_pcm.h; 混音器的"淡出后停掉"用的也是它) */
 

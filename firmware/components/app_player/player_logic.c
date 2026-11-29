@@ -125,43 +125,46 @@ bool player_prefetch_next(int32_t *target, int32_t cur, uint32_t count, unsigned
     return true;
 }
 
-void player_fade_out_begin(player_fade_out_t *f)
+/* 两个 Q15 增益相乘。32767 在 Q15 里是 32767/32768 而不是 1, 两个"不衰减"直接乘会变成 32766 ——
+ * 所以有一头不衰减就直接取另一头; 其余四舍五入 */
+static inline int32_t mul_q15(int32_t a, int32_t b)
 {
-    if (f == NULL) return;
-    f->on = true;
-    f->gain_q15 = 32767;
+    if (a >= 32767) return b;
+    if (b >= 32767) return a;
+    return (int32_t)(((int64_t)a * b + 16384) >> 15);
 }
 
-int32_t player_fade_out_step(player_fade_out_t *f, int64_t remain_ms, uint32_t lead_ms, int32_t floor_q15)
+void player_fade_in(player_fade_t *f, uint64_t now_frame, uint64_t len_frames)
 {
-    if (f == NULL || !f->on) return 32767;
-    int32_t target;
-    if (remain_ms <= 0) {
-        target = 0;
-    } else if (remain_ms >= (int64_t)lead_ms || lead_ms == 0) {
-        target = 32767;
-    } else {
-        target = (int32_t)(((uint64_t)remain_ms * 32767u + lead_ms / 2) / lead_ms);   /* 四舍五入 */
+    if (f == NULL) return;
+    cube_ramp_set(&f->in, now_frame, len_frames, 0, 32767);
+}
+
+void player_fade_out(player_fade_t *f, uint64_t song_end_frame, uint64_t len_frames, int32_t floor_q15)
+{
+    if (f == NULL) return;
+    if (song_end_frame == 0 || len_frames == 0 || song_end_frame < len_frames) {
+        f->out_on = false;                    /* 没有估计 / 斜坡放不下: 不淡出 */
+        return;
     }
-    if (target < floor_q15) target = (floor_q15 < 0) ? 0 : floor_q15;                 /* 下限 */
-    if (target > f->gain_q15) target = f->gain_q15;     /* 只降不升 */
-    f->gain_q15 = target;
-    return target;
+    if (!f->out_on) f->out_gain_q15 = 32767;  /* 刚开始淡出: 从满增益起 */
+    f->out_on = true;
+    cube_ramp_set(&f->out, song_end_frame - len_frames, len_frames, 32767, (floor_q15 < 0) ? 0 : floor_q15);
 }
 
-void player_fade_in_begin(player_fade_in_t *f, uint64_t now_frame, uint64_t len_frames)
+void player_fade_gains(player_fade_t *f, uint64_t frame0, uint64_t frames, int32_t *g0, int32_t *g1)
 {
-    if (f == NULL) return;
-    f->on = len_frames > 0;
-    f->start_frame = now_frame;
-    f->len_frames = len_frames;
-}
-
-int32_t player_fade_in_gain(const player_fade_in_t *f, uint64_t frame)
-{
-    if (f == NULL || !f->on || f->len_frames == 0) return 32767;
-    if (frame <= f->start_frame) return 0;
-    uint64_t e = frame - f->start_frame;
-    if (e >= f->len_frames) return 32767;
-    return (int32_t)(e * 32767u / f->len_frames);
+    int32_t in0 = 32767, in1 = 32767, out0 = 32767, out1 = 32767;
+    if (f != NULL) {
+        in0 = cube_ramp_at(&f->in, frame0);
+        in1 = cube_ramp_at(&f->in, frame0 + frames);
+        if (f->out_on) {
+            out0 = f->out_gain_q15;
+            out1 = cube_ramp_at(&f->out, frame0 + frames);
+            if (out1 > out0) out1 = out0;     /* 只降不升 */
+            f->out_gain_q15 = out1;
+        }
+    }
+    if (g0 != NULL) *g0 = mul_q15(in0, out0);
+    if (g1 != NULL) *g1 = mul_q15(in1, out1);
 }

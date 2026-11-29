@@ -8,11 +8,13 @@
   audio_gain_check.py fadeout <淡出录音.wav> <参考录音.wav>   增益应从 1 线性降到 0(时长见 DESIGN.md §5.4)
   audio_gain_check.py switch  <切歌录音.wav> <参考录音.wav>   手动切歌时正在响的声音应迅速降到 0(约 0.15 秒)
   audio_gain_check.py resume  <续播录音.wav> <参考录音.wav>   暂停后续播: 以最长的一段静音之后为 0, 增益应从 0 线性升到 1
+  audio_gain_check.py tonefade <录音.wav>                       测试音的淡出(tone … fade): 振幅恒定, 每段有效值 ÷ 稳态就是增益
   audio_gain_check.py envelope <录音.wav>                      没有参考时只看电平和相邻样本的最大突跳
 
 录音怎么来(tools/player_check.py 会把整套流程跑完; 前提是先 `play rec on`):
   fadeout: 每次淡出开始时设备自动录 10 秒, `rec get` 取; 参考是 `play predict off` 下的同一首歌
-  switch : 同一首播两遍, 都在出声后第 20 秒开始录 6 秒; 第二遍在第 22 秒发切歌命令
+  switch : 同一首播两遍, 都在出声后第 20 秒开始录 6 秒; 第二遍在第 22 秒发切歌命令(网络慢的时段对不准,
+           改用 tone: 不联网, 测试音走到同一条混音链路)
   resume : 同一首播两遍; 第二遍录着的时侯暂停 2.5 秒再续播
 要挑歌: 有的歌结尾是静音尾巴、开头有 0.4 ~ 0.6 秒静音(编码器延迟 + 前奏), 这些段信号太小, 比值量不出来
 (脚本会跳过并标 "--")。
@@ -52,25 +54,37 @@ def resample_linear(ref, rate):
 
 def align(dev, ref, t_from, t_len, span=None, step0=48):
     """在 dev[t_from : t_from+span] 里挑能量最大的 t_len 帧当模板(安静段里两次录音只剩互不相关的噪声, 对不准),
-    到 ref 里找互相关最大的位置。span 省略 = 就用 dev[t_from : t_from+t_len]。返回 (相关系数, 偏移: 参考帧号 = 设备帧号 + 偏移)"""
+    到 ref 里找互相关最大的位置。音乐里相似的乐句会重复, 短模板容易认错地方 —— 所以粗搜留下前几个候选,
+    再各自用"模板加前后各一段"的长模板精算, 取相关最高的。span 省略 = 就用 dev[t_from : t_from+t_len]。
+    返回 (相关系数, 偏移: 参考帧号 = 设备帧号 + 偏移)"""
     if span is not None and span > t_len:
         seg = dev[t_from:t_from + span]
         e = np.convolve(seg ** 2, np.ones(t_len) / t_len, mode="valid")   # 每个起点的 t_len 帧能量
         t_from = t_from + int(np.argmax(e))
     tpl = dev[t_from:t_from + t_len]
-    best = (-1.0, 0)
+    cands = []
     for k in range(0, len(ref) - t_len, step0):
-        s = ref[k:k + t_len]
-        c = float(np.dot(s, tpl) / (np.linalg.norm(s) * np.linalg.norm(tpl) + 1e-9))
-        if c > best[0]:
-            best = (c, k)
-    c0, k0 = best
-    for k in range(max(0, k0 - step0), min(len(ref) - t_len, k0 + step0)):
-        s = ref[k:k + t_len]
-        c = float(np.dot(s, tpl) / (np.linalg.norm(s) * np.linalg.norm(tpl) + 1e-9))
-        if c > best[0]:
-            best = (c, k)
-    return best[0], best[1] - t_from
+        s_ = ref[k:k + t_len]
+        cands.append((float(np.dot(s_, tpl) / (np.linalg.norm(s_) * np.linalg.norm(tpl) + 1e-9)), k))
+    cands.sort(reverse=True)
+    # 长模板: 模板前后各扩展 t_len(到 dev 的边界为止); ext 从 dev 的第 e_from 帧起
+    e_from = max(0, t_from - t_len)
+    e_to = min(len(dev), t_from + 2 * t_len)
+    ext = dev[e_from:e_to]
+    best = (-1.0, 0)                     # (相关系数, ext 在 ref 里的起点)
+    seen = set()
+    for _, k0 in cands[:6]:
+        lo = max(0, k0 - (t_from - e_from) - step0)
+        hi = min(len(ref) - len(ext), k0 - (t_from - e_from) + step0)
+        for k in range(lo, hi + 1):
+            if k in seen:
+                continue
+            seen.add(k)
+            s_ = ref[k:k + len(ext)]
+            c = float(np.dot(s_, ext) / (np.linalg.norm(s_) * np.linalg.norm(ext) + 1e-9))
+            if c > best[0]:
+                best = (c, k)
+    return best[0], best[1] - e_from
 
 
 def gains(dev, ref, off, win, start=0, stop=None, thr=20.0):
@@ -266,6 +280,44 @@ def resume(dev_path, ref_path):
     return 0
 
 
+def tonefade(path):
+    """测试音(tone … fade)的淡出: 纯音的振幅恒定, 所以每一小段的峰值 ÷ 稳态峰值 就是增益 —— 不用参考录音,
+    也不用互相关对齐(纯音是周期信号, 互相关的峰到处都是, 对不准)。用峰值而不用有效值: 5 毫秒的窗里只装得下
+    两三个周期, 有效值会随窗里装了几个周期抖动"""
+    dev, rate = load(path)
+    W = 240                                      # 5 ms
+    n = len(dev) // W
+    pk = np.array([np.max(np.abs(dev[i * W:(i + 1) * W])) for i in range(n)])
+    on = np.flatnonzero(pk > pk.max() * 0.5)
+    if len(on) < 60:
+        print("录音里没有找到持续的测试音")
+        return 1
+    start = int(on[0])
+    steady = float(np.median(pk[start + 30:start + 300]))    # 跳过开头 150 毫秒(起播自己的 20 毫秒淡入)
+    g = pk / steady
+    print(f"{path}: 测试音从 {start * W / 48000:.3f} 秒起, 稳态峰值 {steady:.0f}; 稳态段增益 "
+          f"{np.min(g[start + 30:start + 300]):.3f} ~ {np.max(g[start + 30:start + 300]):.3f}")
+    below = np.flatnonzero(g[start + 30:] < 0.95)
+    if len(below) == 0:
+        print("没有淡出: 直到测试音结束增益都接近 1")
+        return 0
+    first = start + 30 + int(below[0])
+    # 淡出段 = 从 first 往后、连续下降到 < 0.03 的那一段
+    last = first + int(np.flatnonzero(g[first:] < 0.03)[0])
+    ts = (np.arange(first - 1, last + 1) - (first - 1)) * W / 48000.0
+    gs = g[first - 1:last + 1]                   # 带上起点之前的那一段(它还是满的): 斜坡从那里开始
+    a1, a0 = np.polyfit(ts, gs, 1)
+    res = gs - (a1 * ts + a0)
+    print(f"淡出: 从录音的 {(first - 1) * W / 48000:.3f} 秒开始, 历时 {(len(gs) - 1) * 5} 毫秒降到 0 附近; "
+          f"直线拟合 g=1 在 {-a0 / a1 * 1000:.0f} 毫秒、g=0 在 {(1 - a0) / a1 * 1000:.0f} 毫秒(相对起点), "
+          f"历时 {1 / abs(a1) * 1000:.0f} 毫秒; 离直线最大 {100 * np.max(np.abs(res)):.1f} 个百分点, "
+          f"均方根 {100 * np.sqrt(np.mean(res ** 2)):.2f}")
+    print("增益(每 5 毫秒): " + " ".join(f"{v:.2f}" for v in gs))
+    after = pk[last + 1:last + 1 + 40]
+    print(f"淡出之后 200 毫秒里的最大峰值: {after.max() if len(after) else 0:.0f}(0 = 已经停掉)")
+    return 0
+
+
 def envelope(path):
     dev, rate = load(path)
     W = 2400                                     # 50 ms
@@ -292,6 +344,8 @@ def main():
         return switch(sys.argv[2], sys.argv[3])
     if mode == "resume" and len(sys.argv) == 4:
         return resume(sys.argv[2], sys.argv[3])
+    if mode == "tonefade" and len(sys.argv) == 3:
+        return tonefade(sys.argv[2])
     if mode == "envelope" and len(sys.argv) == 3:
         return envelope(sys.argv[2])
     print(__doc__)
