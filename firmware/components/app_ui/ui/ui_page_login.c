@@ -53,41 +53,12 @@ static bool c_status_mid;
 /* 位图变了(设备后端换了一张码 / 清空)才重画 */
 static void draw_qr(const ui_model_t *m)
 {
-    if (m->login_qr == s_qr_drawn && m->login_qr_size == s_qr_size_drawn) return;
-    s_qr_drawn = m->login_qr;
-    s_qr_size_drawn = m->login_qr_size;
+    if (m->login.qr == s_qr_drawn && m->login.qr_size == s_qr_size_drawn) return;
+    s_qr_drawn = m->login.qr;
+    s_qr_size_drawn = m->login.qr_size;
     if (s_canvas_buf == NULL) return;
-    ui_qr_draw((uint16_t *)s_canvas_buf, QR_CANVAS, m->login_qr, (int)m->login_qr_size, QR_MODULE_PX);
+    ui_qr_draw((uint16_t *)s_canvas_buf, QR_CANVAS, m->login.qr, (int)m->login.qr_size, QR_MODULE_PX);
     lv_obj_invalidate(s_canvas);
-}
-
-/* "你好，<昵称>": 昵称超过 NICK_CHARS 个字符时按字符边界截断并加省略号(昵称可能是 emoji) */
-static void nick_line(char *out, size_t cap, const char *nick)
-{
-    size_t used = 0;
-    int chars = 0;
-    bool cut = false;
-    for (const char *p = nick; *p; ) {
-        size_t len = 1;
-        unsigned char b = (unsigned char)*p;
-        if (b >= 0xF0) len = 4;
-        else if (b >= 0xE0) len = 3;
-        else if (b >= 0xC0) len = 2;
-        if (p[len - 1] == 0) break;                 /* 截断的多字节序列: 不要 */
-        if (chars == NICK_CHARS) {                  /* 还有字符没放下 */
-            cut = true;
-            break;
-        }
-        if (used + len + 4 >= cap) break;
-        memcpy(out + used, p, len);
-        used += len;
-        p += len;
-        chars++;
-    }
-    if (cut) {
-        used += (size_t)snprintf(out + used, cap - used, "…");   /* … 在 18px 字库里占 3 字节 */
-    }
-    out[used] = 0;
 }
 
 static void refresh_clicked(lv_event_t *e)
@@ -143,13 +114,13 @@ static void refresh(void)
     const ui_model_t *m = ui_model();
     draw_qr(m);
 
-    bool logged = (m->login == UI_LOGIN_LOGGED_IN);
-    bool qr_on = (m->login == UI_LOGIN_WAIT_SCAN || m->login == UI_LOGIN_SCANNED);
-    bool hint_on = qr_on || m->login == UI_LOGIN_GETTING_QR;
+    bool logged = (m->login.state == UI_LOGIN_LOGGED_IN);
+    bool qr_on = (m->login.state == UI_LOGIN_WAIT_SCAN || m->login.state == UI_LOGIN_SCANNED);
+    bool hint_on = qr_on || m->login.state == UI_LOGIN_GETTING_QR;
 
     ui_util_set_hidden_if_changed(s_canvas, &c_canvas_hidden, !qr_on);
     ui_util_set_hidden_if_changed(s_hint, &c_hint_hidden, !hint_on);
-    ui_util_set_hidden_if_changed(s_btn, &c_btn_hidden, !(m->login_can_refresh && !logged));
+    ui_util_set_hidden_if_changed(s_btn, &c_btn_hidden, !(m->login.can_refresh && !logged));
     ui_util_set_hidden_if_changed(s_ok, &c_ok_hidden, !logged);
     ui_util_set_hidden_if_changed(s_nick, &c_nick_hidden, !logged);
     ui_util_set_hidden_if_changed(s_status, &c_status_hidden, logged);
@@ -160,19 +131,19 @@ static void refresh(void)
         c_status_mid = mid;
         lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, mid ? Y_STATUS_MID : Y_STATUS);
     }
-    ui_util_set_text_if_changed(s_status, c_msg, sizeof(c_msg), m->login_msg);
+    ui_util_set_text_if_changed(s_status, c_msg, sizeof(c_msg), m->login.msg);
 
     uint32_t color = UI_C_TEXT2;
-    if (m->login == UI_LOGIN_SCANNED) color = UI_C_PRIMARY;          /* 已扫码: 红色提醒去手机上确认 */
-    if (m->login == UI_LOGIN_ERROR || m->login == UI_LOGIN_EXPIRED || m->login == UI_LOGIN_BLOCKED ||
-        m->login == UI_LOGIN_COOKIE_BAD) {
-        color = m->login_can_refresh ? UI_C_PRIMARY : UI_C_TEXT2;    /* 要用户出手时才用红色 */
+    if (m->login.state == UI_LOGIN_SCANNED) color = UI_C_PRIMARY;          /* 已扫码: 红色提醒去手机上确认 */
+    if (m->login.state == UI_LOGIN_ERROR || m->login.state == UI_LOGIN_EXPIRED || m->login.state == UI_LOGIN_BLOCKED ||
+        m->login.state == UI_LOGIN_COOKIE_BAD) {
+        color = m->login.can_refresh ? UI_C_PRIMARY : UI_C_TEXT2;    /* 要用户出手时才用红色 */
     }
     ui_util_set_text_color_if_changed(s_status, &c_msg_color, color);
 
     if (logged) {
         char line[96];
-        nick_line(line, sizeof(line), m->login_nick);
+        ui_text_cut(line, sizeof(line), m->login.nick, NICK_CHARS);
         char hello[sizeof(line) + 16];
         snprintf(hello, sizeof(hello), "你好，%s", line);
         ui_util_set_text_if_changed(s_nick, c_nick, sizeof(c_nick), hello);

@@ -64,6 +64,9 @@ typedef struct {
     uint32_t pf_rx;             /* 预取的那首已经收了多少字节 */
 } app_player_diag_t;
 void app_player_diag(app_player_diag_t *out);
+/* 预取状态的中文短词(没有 / 取地址 / 地址到手 / 下载中 / 收完): 给控制台显示用 —— 文案只在播放器组件里有这一份
+ * (2026-11-29 之前控制台自己另抄过一张一样的表) */
+const char *app_player_pf_word(unsigned st);
 
 /* 排障: 一首歌开头收到的压缩数据留一份(APP_PLAYER_GRAB_BYTES 字节, PSRAM), 传回电脑上用同一份解码器
  * 代码复现问题用。2026-11-28 排查"杂音"时加的。2026-11-29 起要先 `play grab on`: 打开之后每一首开始下载时

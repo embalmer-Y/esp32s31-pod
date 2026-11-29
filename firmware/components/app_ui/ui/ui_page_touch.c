@@ -108,16 +108,16 @@ static void refresh(void)
 {
     const ui_model_t *m = ui_model();
     char batt[12];
-    if (m->battery_pct == 0xFF) {
+    if (m->sys.battery_pct == 0xFF) {
         snprintf(batt, sizeof(batt), "--");
     } else {
-        snprintf(batt, sizeof(batt), "%u", (unsigned)m->battery_pct);
+        snprintf(batt, sizeof(batt), "%u", (unsigned)m->sys.battery_pct);
     }
     static const char *const net_name[] = { "WiFi 未配置", "WiFi 连接中", "WiFi 已连接" };
     char line[96];
     snprintf(line, sizeof(line), "电量 %s%%  %s  %s", batt,
-             net_name[m->net <= UI_NET_UP ? m->net : UI_NET_OFF],
-             m->sd_ok ? "SD 已挂载" : "无 SD 卡");
+             net_name[m->net.state <= UI_NET_UP ? m->net.state : UI_NET_OFF],
+             m->sys.sd_ok ? "SD 已挂载" : "无 SD 卡");
     ui_util_set_text_if_changed(s_status, c_status, sizeof(c_status), line);
 }
 

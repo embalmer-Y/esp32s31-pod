@@ -58,6 +58,8 @@ void ui_util_set_hidden_if_changed(lv_obj_t *o, bool *cache, bool hidden);
 #include "ui_qr_draw.h"
 /* 播放器小图标(同样是纯像素) */
 #include "ui_icons.h"
+/* 文本小工具(昵称按字符截断、时长格式化; 纯 C, 宿主可测) */
+#include "ui_text.h"
 /* 胶囊按钮(DESIGN.md §3.1: 网易云红底、圆角 = 胶囊、白字)。clicked 在 LVGL 任务里被调 */
 lv_obj_t *ui_util_button(lv_obj_t *parent, const char *text, int32_t w, int32_t h,
                          lv_event_cb_t clicked, void *user_data);

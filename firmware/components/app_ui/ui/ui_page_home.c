@@ -44,7 +44,7 @@
 #define BIGICON_PX     24              /* 迷你条按钮里的图标 */
 #define NAME_W         176
 #define NAME_W_TAG     124             /* 带"不可播"标记时歌名让出位置 */
-#define NICK_CHARS     9               /* 歌单头上昵称最多显示几个字 */
+#define NICK_CHARS     9               /* 歌单头上昵称最多显示几个字(截断在 ui_text_cut) */
 #define TIME_W         56
 
 typedef struct {
@@ -120,43 +120,6 @@ static lv_obj_t *make_icon(lv_obj_t *parent, int px, int x, int y, ui_icon_t ico
         redraw_icon(c, px, icon, fg, bg);
     }
     return c;
-}
-
-/* 昵称截到 NICK_CHARS 个字(按 UTF-8 字符边界), 超了加省略号 */
-static void nick_line(char *out, size_t cap, const char *nick)
-{
-    size_t used = 0;
-    int chars = 0;
-    bool cut = false;
-    for (const char *q = nick; *q; ) {
-        size_t len = 1;
-        unsigned char b = (unsigned char)*q;
-        if (b >= 0xF0) len = 4;
-        else if (b >= 0xE0) len = 3;
-        else if (b >= 0xC0) len = 2;
-        if (q[len - 1] == 0) break;
-        if (chars == NICK_CHARS || used + len + 4 >= cap) {
-            cut = true;
-            break;
-        }
-        memcpy(out + used, q, len);
-        used += len;
-        q += len;
-        chars++;
-    }
-    if (cut) used += (size_t)snprintf(out + used, cap - used, "…");
-    out[used] = 0;
-}
-
-/* "03:27" */
-static void time_text(char *out, size_t cap, uint32_t ms)
-{
-    if (ms == 0) {
-        snprintf(out, cap, "--:--");
-        return;
-    }
-    uint32_t s = (ms + 999) / 1000;
-    snprintf(out, cap, "%02" PRIu32 ":%02" PRIu32, s / 60, s % 60);
 }
 
 static void plain_obj(lv_obj_t *o)
@@ -272,14 +235,14 @@ static void rebind(bool refetch)
     int32_t sy = lv_obj_get_scroll_y(s_list);
     int first = (int)(sy / ROW_H) - 1;
     if (first < 0) first = 0;
-    bool cur_valid = (m->player_state != UI_PLAYER_IDLE && m->player_index >= 0);
-    bool paused = (m->player_state == UI_PLAYER_PAUSED);
+    bool cur_valid = (m->player.state != UI_PLAYER_IDLE && m->player.index >= 0);
+    bool paused = (m->player.state == UI_PLAYER_PAUSED);
     for (int i = 0; i < ROWS; i++) {
         row_t *r = &s_rows[i];
         int idx = first + i;
         bool moved = (idx != r->idx);
         if (moved) {
-            if ((uint32_t)idx >= m->lib_count) {
+            if ((uint32_t)idx >= m->lib.count) {
                 /* 这个序号上还没有歌: 藏起来, 但不算"绑过"(idx 留 -1), 歌到了下一拍会重新绑 */
                 r->idx = -1;
                 lv_obj_set_hidden(r->obj, true);
@@ -290,7 +253,7 @@ static void rebind(bool refetch)
             lv_obj_set_user_data(r->obj, (void *)(intptr_t)idx);
             lv_obj_set_hidden(r->obj, false);
         }
-        if ((uint32_t)idx >= m->lib_count) continue;
+        if ((uint32_t)idx >= m->lib.count) continue;
 
         ui_lib_row_t d;
         if ((moved || refetch) && ui_ctl_lib_row(idx, &d) && d.valid) {
@@ -300,10 +263,10 @@ static void rebind(bool refetch)
                 lv_label_set_text(r->num, t);
                 lv_label_set_text(r->name, d.name);
                 lv_label_set_text(r->artist, d.artist);
-                time_text(t, sizeof(t), d.duration_ms);
+                ui_text_time(t, sizeof(t), d.duration_ms);
                 lv_label_set_text(r->time, t);
             }
-            row_state(r, cur_valid && idx == m->player_index, paused, d.unplayable, moved);
+            row_state(r, cur_valid && idx == m->player.index, paused, d.unplayable, moved);
         } else if (moved) {
             /* 这个序号上暂时取不到歌(载入中数组刚换): 先放个占位, 下一拍再取 */
             lv_label_set_text(r->num, "");
@@ -312,7 +275,7 @@ static void rebind(bool refetch)
             lv_label_set_text(r->time, "");
             row_state(r, false, false, false, true);
         } else {
-            row_state(r, cur_valid && idx == m->player_index, paused, r->unplayable, false);
+            row_state(r, cur_valid && idx == m->player.index, paused, r->unplayable, false);
         }
     }
 }
@@ -482,51 +445,51 @@ static void refresh(void)
 
     /* ---- 歌单头 ---- */
     char sub[96];
-    if (m->lib_state == UI_LIB_LOADING && m->lib_count < m->lib_total && m->lib_total > 0) {
-        snprintf(sub, sizeof(sub), "载入中 %" PRIu32 " / %" PRIu32 " 首", m->lib_count, m->lib_total);
-    } else if (m->lib_state == UI_LIB_LOADING) {
+    if (m->lib.state == UI_LIB_LOADING && m->lib.count < m->lib.total && m->lib.total > 0) {
+        snprintf(sub, sizeof(sub), "载入中 %" PRIu32 " / %" PRIu32 " 首", m->lib.count, m->lib.total);
+    } else if (m->lib.state == UI_LIB_LOADING) {
         snprintf(sub, sizeof(sub), "载入中…");
-    } else if (m->lib_count > 0) {
+    } else if (m->lib.count > 0) {
         char nick[40];
-        nick_line(nick, sizeof(nick), m->login_nick);
-        snprintf(sub, sizeof(sub), "%" PRIu32 " 首 · %s", m->lib_state == UI_LIB_READY ? m->lib_total : m->lib_count,
+        ui_text_cut(nick, sizeof(nick), m->login.nick, NICK_CHARS);
+        snprintf(sub, sizeof(sub), "%" PRIu32 " 首 · %s", m->lib.state == UI_LIB_READY ? m->lib.total : m->lib.count,
                  nick);
     } else {
         sub[0] = 0;
     }
     ui_util_set_text_if_changed(s_head_sub, c_head_sub, sizeof(c_head_sub), sub);
     ui_util_set_text_if_changed(s_head_name, c_head_name, sizeof(c_head_name),
-                                m->lib_name[0] ? m->lib_name : "我喜欢的音乐");
-    ui_util_set_hidden_if_changed(s_btn_all, &c_btn_all_on, !(m->lib_count > 0));
+                                m->lib.name[0] ? m->lib.name : "我喜欢的音乐");
+    ui_util_set_hidden_if_changed(s_btn_all, &c_btn_all_on, !(m->lib.count > 0));
 
     /* ---- 状态覆盖层 ---- */
-    bool skel = (m->lib_state == UI_LIB_LOADING && m->lib_count == 0);
+    bool skel = (m->lib.state == UI_LIB_LOADING && m->lib.count == 0);
     if (skel != c_skel_on) {
         c_skel_on = skel;
         for (int i = 0; i < 3; i++) lv_obj_set_hidden(s_skel[i], !skel);
     }
     const char *msg = "";
-    if (m->lib_state == UI_LIB_ERROR) msg = "载入失败，稍后自动重试";
-    else if (m->lib_state == UI_LIB_EMPTY) msg = "还没有喜欢的歌曲\n去网易云音乐 App 里点亮红心吧";
-    else if (m->lib_state == UI_LIB_NONE) msg = "请先登录网易云音乐";
+    if (m->lib.state == UI_LIB_ERROR) msg = "载入失败，稍后自动重试";
+    else if (m->lib.state == UI_LIB_EMPTY) msg = "还没有喜欢的歌曲\n去网易云音乐 App 里点亮红心吧";
+    else if (m->lib.state == UI_LIB_NONE) msg = "请先登录网易云音乐";
     ui_util_set_text_if_changed(s_msg, c_msg, sizeof(c_msg), msg);
     ui_util_set_hidden_if_changed(s_msg, &c_msg_on, (msg[0] == 0));
 
     /* ---- 行 ---- */
-    if (m->lib_count != c_count) {
-        if (m->lib_count < c_count) {
+    if (m->lib.count != c_count) {
+        if (m->lib.count < c_count) {
             /* 新的一份开始了(首数从多变少): 每一行都重新取数据, 不留着上一份的歌名 */
             for (int i = 0; i < ROWS; i++) s_rows[i].idx = -1;
         }
-        c_count = m->lib_count;
-        lv_obj_set_height(s_spacer, ROWS_Y + (int32_t)m->lib_count * ROW_H + 30);
+        c_count = m->lib.count;
+        lv_obj_set_height(s_spacer, ROWS_Y + (int32_t)m->lib.count * ROW_H + 30);
     }
     bool refetch = (lv_tick_elaps(c_row_tick) > 1000);     /* 可播性可能变了(播放器试过之后置灰) */
     if (refetch) c_row_tick = lv_tick_get();
     rebind(refetch);
 
     /* ---- 迷你播放条 ---- */
-    bool bar = (m->player_state != UI_PLAYER_IDLE);
+    bool bar = (m->player.state != UI_PLAYER_IDLE);
     if (bar != c_bar_on) {
         c_bar_on = bar;
         lv_obj_set_hidden(s_bar, !bar);
@@ -534,12 +497,12 @@ static void refresh(void)
     }
     if (bar) {
         const char *title = "";
-        if (m->player_index >= 0 && (uint32_t)m->player_index < m->lib_count) {
+        if (m->player.index >= 0 && (uint32_t)m->player.index < m->lib.count) {
             ui_lib_row_t d;
-            if (ui_ctl_lib_row(m->player_index, &d) && d.valid) title = d.name;
+            if (ui_ctl_lib_row(m->player.index, &d) && d.valid) title = d.name;
         }
         ui_util_set_text_if_changed(s_bar_title, c_bar_title, sizeof(c_bar_title), title);
-        bool paused = (m->player_state == UI_PLAYER_PAUSED);
+        bool paused = (m->player.state == UI_PLAYER_PAUSED);
         if (paused != c_bar_paused) {
             c_bar_paused = paused;
             redraw_icon(s_bar_toggle, BIGICON_PX, paused ? UI_ICON_PLAY : UI_ICON_PAUSE, UI_C_TEXT, UI_C_PRIMARY);
@@ -548,9 +511,9 @@ static void refresh(void)
     }
 
     /* ---- 提示: 来一条显示 2 秒(控件和计时在 ui_pages.c, 与音量提示共用) ---- */
-    if (m->toast_seq != c_toast_seq) {
-        c_toast_seq = m->toast_seq;
-        ui_hint_text(toast_text(m->toast));
+    if (m->hint.toast_seq != c_toast_seq) {
+        c_toast_seq = m->hint.toast_seq;
+        ui_hint_text(toast_text(m->hint.toast));
     }
 }
 

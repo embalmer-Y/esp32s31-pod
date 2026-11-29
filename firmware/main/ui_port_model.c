@@ -48,8 +48,11 @@ void copy_str(char *dst, size_t cap, const char *src)
     (void)cube_utf8_copy(dst, cap, src);
 }
 
-/* 界面契约里的登录状态与事件总线上的必须是同一套数值(转成 int 比较: 不同枚举类型直接比较
- * 会被编译器警告) */
+/* ==================== 界面契约与事件词汇表的数值一致性 ====================
+ * ui_model.h 里凡是注明"数值与事件总线上的 … 一致"的枚举, 都在这里断言(2026-11-29 架构重构批次 G 补全并集中:
+ * 原来只断言了登录 / 歌单 / 播放器 / 提示四组, 配网与电池两组漏了)。只能放在装配层: 这里的文件同时看得见
+ * ui_model.h(app_ui)和 pod_events.h, 而 app_ui 自己不许依赖事件词汇表。
+ * 转成 int 比较: 不同枚举类型直接比较会被编译器警告 */
 #define UI_SAME(a, b) ((int)(a) == (int)(b))
 _Static_assert(UI_SAME(UI_LOGIN_OFFLINE, CUBE_LOGIN_OFFLINE) && UI_SAME(UI_LOGIN_CHECKING, CUBE_LOGIN_CHECKING) &&
                UI_SAME(UI_LOGIN_LOGGED_IN, CUBE_LOGIN_LOGGED_IN) &&
@@ -60,10 +63,11 @@ _Static_assert(UI_SAME(UI_LOGIN_OFFLINE, CUBE_LOGIN_OFFLINE) && UI_SAME(UI_LOGIN
                UI_SAME(UI_LOGIN_BLOCKED, CUBE_LOGIN_BLOCKED) &&
                UI_SAME(UI_LOGIN_COOKIE_BAD, CUBE_LOGIN_COOKIE_BAD),
                "ui_login_state_t 与 cube_login_state_t 的数值必须一致");
-#undef UI_SAME
-
-/* M3: 歌单 / 播放器 / 提示的枚举同样要和事件总线上的数值一致 */
-#define UI_SAME(a, b) ((int)(a) == (int)(b))
+_Static_assert(UI_SAME(UI_PROV_STOPPED, CUBE_PROV_STOPPED) && UI_SAME(UI_PROV_WAIT_PHONE, CUBE_PROV_WAIT_PHONE) &&
+               UI_SAME(UI_PROV_PHONE_CONNECTED, CUBE_PROV_PHONE_CONNECTED) &&
+               UI_SAME(UI_PROV_CONNECTING, CUBE_PROV_CONNECTING) &&
+               UI_SAME(UI_PROV_FAILED, CUBE_PROV_FAILED) && UI_SAME(UI_PROV_SUCCESS, CUBE_PROV_SUCCESS),
+               "ui_prov_state_t 与 cube_prov_state_t 的数值必须一致");
 _Static_assert(UI_SAME(UI_LIB_NONE, CUBE_LIB_NONE) && UI_SAME(UI_LIB_LOADING, CUBE_LIB_LOADING) &&
                UI_SAME(UI_LIB_READY, CUBE_LIB_READY) && UI_SAME(UI_LIB_EMPTY, CUBE_LIB_EMPTY) &&
                UI_SAME(UI_LIB_ERROR, CUBE_LIB_ERROR),
@@ -76,7 +80,11 @@ _Static_assert(UI_SAME(UI_TOAST_NONE, CUBE_PLAYER_TOAST_NONE) && UI_SAME(UI_TOAS
                UI_SAME(UI_TOAST_ALL_SKIP, CUBE_PLAYER_TOAST_ALL_SKIP) &&
                UI_SAME(UI_TOAST_TRIAL, CUBE_PLAYER_TOAST_TRIAL),
                "ui_toast_t 与 cube_player_toast_t 的数值必须一致");
+_Static_assert(UI_SAME(UI_BATT_DISCHARGING, CUBE_BATT_DISCHARGING) && UI_SAME(UI_BATT_CHARGING, CUBE_BATT_CHARGING) &&
+               UI_SAME(UI_BATT_FULL, CUBE_BATT_FULL) && UI_SAME(UI_BATT_NOT_CHARGING, CUBE_BATT_NOT_CHARGING),
+               "ui_batt_state_t 与 cube_batt_state_t 的数值必须一致");
 #undef UI_SAME
+/* (ui_net_state_t 与 ui_page_t 是模型自己的, 事件词汇表里没有对应的枚举, 后端从 WiFi 事件换算 / 自己决定) */
 
 static bool s_login_dirty = true;          /* 登录快照还没同步进模型 */
 static bool s_lib_dirty = true;            /* 歌单快照还没同步进模型 */
@@ -92,13 +100,13 @@ static void sync_login(bool can_wait)
     app_session_qr(&bits, &qrn);
     bool qr_on = (state == CUBE_LOGIN_WAIT_SCAN || state == CUBE_LOGIN_SCANNED);
     if (!ui_model_lock(can_wait ? pdMS_TO_TICKS(200) : 0)) return;
-    s_model.login = (ui_login_state_t)state;
-    s_model.login_can_refresh = app_session_can_refresh();
-    app_session_state_text(s_model.login_msg, sizeof(s_model.login_msg));
-    copy_str(s_model.login_nick, sizeof(s_model.login_nick), app_session_nickname());
-    s_model.login_uid = app_session_uid();
-    s_model.login_qr = qr_on ? bits : NULL;
-    s_model.login_qr_size = qrn;
+    s_model.login.state = (ui_login_state_t)state;
+    s_model.login.can_refresh = app_session_can_refresh();
+    app_session_state_text(s_model.login.msg, sizeof(s_model.login.msg));
+    copy_str(s_model.login.nick, sizeof(s_model.login.nick), app_session_nickname());
+    s_model.login.uid = app_session_uid();
+    s_model.login.qr = qr_on ? bits : NULL;
+    s_model.login.qr_size = qrn;
     ui_model_unlock();
     s_login_dirty = false;
 }
@@ -108,10 +116,10 @@ static void sync_login(bool can_wait)
 static void sync_library(bool can_wait)
 {
     if (!ui_model_lock(can_wait ? pdMS_TO_TICKS(200) : 0)) return;
-    s_model.lib_state = (ui_lib_state_t)app_ncm_lib_state();
-    s_model.lib_count = (uint32_t)app_ncm_lib_count();
+    s_model.lib.state = (ui_lib_state_t)app_ncm_lib_state();
+    s_model.lib.count = (uint32_t)app_ncm_lib_count();
     const ncm_playlist_t *pl = app_ncm_lib_playlist();
-    copy_str(s_model.lib_name, sizeof(s_model.lib_name), pl != NULL ? pl->name : "");
+    copy_str(s_model.lib.name, sizeof(s_model.lib.name), pl != NULL ? pl->name : "");
     ui_model_unlock();
     s_lib_dirty = false;
 }
@@ -119,8 +127,8 @@ static void sync_library(bool can_wait)
 /* 播放器的标量抄进模型(便宜, 每次节拍都抄; 事件只负责把提示及时送到) */
 static void sync_player(void)
 {
-    s_model.player_state = app_player_state();
-    s_model.player_index = app_player_index();
+    s_model.player.state = app_player_state();
+    s_model.player.index = app_player_index();
 }
 
 /* 生成配网页地址的二维码位图(DESIGN.md §5.1: 屏上的二维码指向 http://192.168.4.1)。
@@ -144,33 +152,33 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
     (void)ctx;
     switch (id) {
     case CUBE_EVT_VOLUME_CHANGED:
-        if (data != NULL && len == sizeof(int)) s_model.volume = *(const int *)data;
+        if (data != NULL && len == sizeof(int)) s_model.sys.volume = *(const int *)data;
         break;
     case CUBE_EVT_BATTERY:
         if (data != NULL && len == sizeof(cube_battery_t)) {
             const cube_battery_t *b = (const cube_battery_t *)data;
-            s_model.battery_pct = b->percent;
-            s_model.battery_state = b->state;
+            s_model.sys.battery_pct = b->percent;
+            s_model.sys.battery_state = b->state;
         }
         break;
     case CUBE_EVT_WIFI_CONNECTED:
-        s_model.net = UI_NET_UP;
+        s_model.net.state = UI_NET_UP;
         break;
     case CUBE_EVT_WIFI_DISCONNECTED:
         /* 开/关热点也会产生一次断开通知: 已有凭据的设备此时是"正在重连" */
-        if (s_model.net != UI_NET_OFF) s_model.net = UI_NET_CONNECTING;
+        if (s_model.net.state != UI_NET_OFF) s_model.net.state = UI_NET_CONNECTING;
         break;
     case CUBE_EVT_SD_READY:
-        s_model.sd_ok = true;
+        s_model.sys.sd_ok = true;
         break;
     case CUBE_EVT_PROV: {
         const cube_prov_evt_t *e = (const cube_prov_evt_t *)data;
         if (data == NULL || len != sizeof(*e)) break;
         if (e->state == CUBE_PROV_STOPPED) {
             if (ui_model_lock(0)) {
-                s_model.prov_state = UI_PROV_STOPPED;
-                s_model.prov_msg[0] = 0;
-                s_model.prov_qr = NULL;
+                s_model.prov.state = UI_PROV_STOPPED;
+                s_model.prov.msg[0] = 0;
+                s_model.prov.qr = NULL;
                 ui_model_unlock();
             }
             break;
@@ -185,12 +193,12 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
         }
         if (s_qr_bits == NULL) make_prov_qr();
         if (ui_model_lock(0)) {
-            s_model.prov_state = (ui_prov_state_t)e->state;
-            copy_str(s_model.prov_ssid, sizeof(s_model.prov_ssid), ssid);
-            copy_str(s_model.prov_pass, sizeof(s_model.prov_pass), pass);
-            copy_str(s_model.prov_msg, sizeof(s_model.prov_msg), e->msg);
-            s_model.prov_qr = s_qr_bits;
-            s_model.prov_qr_size = s_qr_size;
+            s_model.prov.state = (ui_prov_state_t)e->state;
+            copy_str(s_model.prov.ssid, sizeof(s_model.prov.ssid), ssid);
+            copy_str(s_model.prov.pass, sizeof(s_model.prov.pass), pass);
+            copy_str(s_model.prov.msg, sizeof(s_model.prov.msg), e->msg);
+            s_model.prov.qr = s_qr_bits;
+            s_model.prov.qr_size = s_qr_size;
             ui_model_unlock();
         }
         break;
@@ -202,15 +210,15 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
     case CUBE_EVT_LIBRARY:
         /* 歌单的总数只在事件里带着(载入中就知道一共多少首) */
         if (data == NULL || len != sizeof(cube_library_evt_t)) break;
-        s_model.lib_total = ((const cube_library_evt_t *)data)->total;
+        s_model.lib.total = ((const cube_library_evt_t *)data)->total;
         sync_library(true);
         break;
     case CUBE_EVT_PLAYER:
         if (data == NULL || len != sizeof(cube_player_evt_t)) break;
         sync_player();
         if (((const cube_player_evt_t *)data)->toast != CUBE_PLAYER_TOAST_NONE) {
-            s_model.toast = (ui_toast_t)((const cube_player_evt_t *)data)->toast;
-            s_model.toast_seq++;             /* 页面看到序号变了就重新显示 2 秒 */
+            s_model.hint.toast = (ui_toast_t)((const cube_player_evt_t *)data)->toast;
+            s_model.hint.toast_seq++;             /* 页面看到序号变了就重新显示 2 秒 */
         }
         break;
     default:
@@ -222,11 +230,11 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
 static void port_tick_cb(void *arg)
 {
     (void)arg;
-    s_model.sd_ok = app_storage_ok();
-    if (s_model.net != UI_NET_OFF && !app_net_is_up()) {
-        s_model.net = UI_NET_CONNECTING;
+    s_model.sys.sd_ok = app_storage_ok();
+    if (s_model.net.state != UI_NET_OFF && !app_net_is_up()) {
+        s_model.net.state = UI_NET_CONNECTING;
     }
-    s_model.time_synced = app_board_time_synced();
+    s_model.sys.time_synced = app_board_time_synced();
 
     /* 登录 / 歌单快照: 上次没抄成(等不到锁)的在这里补 */
     if (s_login_dirty) sync_login(false);
@@ -234,13 +242,13 @@ static void port_tick_cb(void *arg)
     sync_player();
 
     /* WiFi 链路信息: 只在联网状态页用得到才读(WiFi 驱动的查询放在定时器任务里, 越少越好) */
-    if (s_model.net != UI_NET_OFF) {
+    if (s_model.net.state != UI_NET_OFF) {
         app_net_link_t link;
         (void)app_net_link_info(&link);
         if (ui_model_lock(0)) {
-            copy_str(s_model.net_ssid, sizeof(s_model.net_ssid), link.ssid);
-            s_model.net_rssi = link.rssi;
-            copy_str(s_model.net_ip, sizeof(s_model.net_ip), link.ip);
+            copy_str(s_model.net.ssid, sizeof(s_model.net.ssid), link.ssid);
+            s_model.net.rssi = link.rssi;
+            copy_str(s_model.net.ip, sizeof(s_model.net.ip), link.ip);
             ui_model_unlock();
         }
     }
@@ -250,20 +258,20 @@ static void port_tick_cb(void *arg)
 esp_err_t ui_port_init(void)
 {
     memset(&s_model, 0, sizeof(s_model));
-    s_model.volume = audio_mixer_get_master_volume();
-    s_model.brightness = app_settings_brightness();
-    s_model.battery_pct = 0xFF;
-    s_model.net = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
+    s_model.sys.volume = audio_mixer_get_master_volume();
+    s_model.sys.brightness = app_settings_brightness();
+    s_model.sys.battery_pct = 0xFF;
+    s_model.net.state = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
     s_model.page = UI_PAGE_NET;
-    s_model.net_rssi = 127;
+    s_model.net.rssi = 127;
 
     cube_battery_t b;
     if (app_board_battery(&b)) {
-        s_model.battery_pct = b.percent;
-        s_model.battery_state = b.state;
+        s_model.sys.battery_pct = b.percent;
+        s_model.sys.battery_state = b.state;
     }
-    s_model.sd_ok = app_storage_ok();
-    s_model.time_synced = app_board_time_synced();
+    s_model.sys.sd_ok = app_storage_ok();
+    s_model.sys.time_synced = app_board_time_synced();
 
     esp_err_t err = cube_event_subscribe(port_evt_cb, NULL);
     if (err != ESP_OK) {
@@ -278,7 +286,7 @@ esp_err_t ui_port_init(void)
     if (err == ESP_OK) err = esp_timer_start_periodic(tick, 1000000);
     if (err != ESP_OK) ESP_LOGW(TAG, "tick timer: %s", esp_err_to_name(err));
 
-    ESP_LOGI(TAG, "ui_port ready (vol=%d net=%d)", s_model.volume, (int)s_model.net);
+    ESP_LOGI(TAG, "ui_port ready (vol=%d net=%d)", s_model.sys.volume, (int)s_model.net.state);
     return err;
 }
 

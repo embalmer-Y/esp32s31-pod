@@ -32,7 +32,7 @@ static void apply_volume(int percent, bool hint)
     percent = cube_clamp(percent, 0, 100);
     audio_mixer_set_master_volume(percent);
     app_settings_set_volume(percent);
-    if (hint) s_model.volume_seq++;
+    if (hint) s_model.hint.volume_seq++;
 }
 
 void ui_ctl_set_volume(int percent)
@@ -57,7 +57,7 @@ void ui_ctl_set_brightness(int percent)
             ESP_LOGW(TAG, "brightness: %s", esp_err_to_name(err));
             return;
         }
-        s_model.brightness = percent;
+        s_model.sys.brightness = percent;
         app_settings_set_brightness(percent);
     } else {
         ESP_LOGW(TAG, "brightness: lvgl lock timeout");

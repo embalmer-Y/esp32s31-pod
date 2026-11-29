@@ -281,11 +281,11 @@ static void cmd_bl(char *arg)
     char *end = NULL;
     long pct = arg != NULL ? strtol(arg, &end, 10) : -1;
     if (arg == NULL || end == arg || *end != 0 || pct < 0 || pct > 100) {
-        printf("  用法: bl <0-100>(当前 %d)\n", ui_model()->brightness);
+        printf("  用法: bl <0-100>(当前 %d)\n", ui_model()->sys.brightness);
         return;
     }
     ui_ctl_set_brightness((int)pct);
-    printf("  bl %ld: %s\n", pct, ui_model()->brightness == (int)pct ? "ok" : "failed");
+    printf("  bl %ld: %s\n", pct, ui_model()->sys.brightness == (int)pct ? "ok" : "failed");
 }
 
 /* ==================== 显示直写 ==================== */

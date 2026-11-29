@@ -66,6 +66,10 @@ echo "== 播放器小图标( app_ui/ui_icons.c, 纯像素 ) =="
 run test_icons /tmp/esp-pod-test_icons -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_icons.c" "$C/app_ui/ui/ui_icons.c"
 
+echo "== 界面文本小工具( app_ui/ui_text.c: 昵称按字符截断、时长格式化 ) =="
+run test_text /tmp/esp-pod-test_text -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_text.c" "$C/app_ui/ui/ui_text.c"
+
 echo "== 小工具: 清零 / 夹取 / UTF-8( cubecore/cube_util.c ) =="
 run test_cube_util /tmp/esp-pod-test_cube_util -I "$C/cubecore/include" \
     "$C/cubecore/test/test_cube_util.c" "$C/cubecore/cube_util.c"

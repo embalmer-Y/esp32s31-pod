@@ -180,11 +180,9 @@ static void cmd_play(char *arg)
                    (unsigned long)d.ring_bytes, (unsigned long)d.ring_cur_bytes, (unsigned long)d.reads,
                    (unsigned long)d.read_min, (unsigned long)d.read_max);
             {
-                static const char *const pf[] = { "没有", "取地址", "地址到手", "下载中", "收完" };
                 printf("  play 诊断: 这一首 %lu 字节%s, 估计还剩 %ld ms | 淡出增益 %d/32767 | 下一首: %s",
                        (unsigned long)d.file_size, d.file_size != 0 ? "" : "(服务器没给大小)",
-                       (long)d.rem_ms, (int)d.fade_q15,
-                       d.pf_state < 5 ? pf[d.pf_state] : "?");
+                       (long)d.rem_ms, (int)d.fade_q15, app_player_pf_word(d.pf_state));
                 if (d.pf_state != 0 && d.pf_index >= 0) {
                     printf("(第 %ld 首, 已收 %lu 字节)", (long)d.pf_index, (unsigned long)d.pf_rx);
                 }

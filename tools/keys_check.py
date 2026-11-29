@@ -171,10 +171,6 @@ class Board:
         c.close_quietly(self.ser)
 
 
-def saved_count(lines):
-    return sum(1 for s in lines if "settings: saved" in s)
-
-
 def run(prefix, skip_play):
     s = Board(prefix + ".log")
     check("1 开机: 启动完成", s.wait_boot(), f"{s.el():.1f} 秒")
@@ -199,22 +195,24 @@ def run(prefix, skip_play):
 
     # ---- 3 落盘: 连按 3 次只写一次, 且写在最后一次按键约 2 秒后 ----
     s.read(2.6)                                  # 把上一笔的落盘日志收掉
-    t_last = time.time()
     s.key("power click"); s.key("power click"); t_last = time.time(); s.key("power click")
-    n_in_window = saved_count(s.read(1.2))       # 最后一次按键后 0 ~ 1.2 秒: 不该写
-    t_save = None
-    end = time.time() + 3.0
-    lines = []
+    # 按"每一行日志到达的时刻"算。第一版按"哪一次读取读到的"分段(按键后先读 1.2 秒算"不该写"的窗口): 开机时
+    # 歌单还在载入、日志密集的那几秒, 等一条命令结束的时间被拉长, 那个窗口跟着后移, 把 2 秒后的正常落盘包了进去
+    # —— 2026-11-30 误判过一次(设备日志里连按 3 次只写了一次, 时刻是最后一次按键后 2.0 秒)
+    stamps = []                                  # (距最后一次按键的秒数, 行)
+    end = time.time() + 3.2
     while time.time() < end:
         got = s.read(0.1)
-        if any("settings: saved" in x for x in got) and t_save is None:
-            t_save = time.time()
-        lines += got
+        now = time.time()
+        stamps += [(now - t_last, x) for x in got]
+    saves = [t for t, x in stamps if "settings: saved" in x]
+    lines = [x for _, x in stamps]
     m = re.search(r"settings: saved volume=(\d+).*?esp_timer stack free (\d+) bytes", "\n".join(lines))
+    t_save = saves[0] if saves else None
     check("3 落盘: 连按 3 次只写一次, 在最后一次按键约 2 秒后",
-          n_in_window == 0 and saved_count(lines) == 1 and t_save is not None and 1.3 <= t_save - t_last <= 3.0,
-          f"按键后 1.2 秒内写了 {n_in_window} 次; 之后 {saved_count(lines)} 次, 距最后一次按键 "
-          f"{(t_save - t_last) if t_save else -1:.2f} 秒; 定时器任务栈余量 {m.group(2) if m else '?'} 字节")
+          len(saves) == 1 and 1.3 <= saves[0] <= 3.0,
+          f"写了 {len(saves)} 次, 距最后一次按键 {t_save if t_save is not None else -1:.2f} 秒"
+          f"(1.2 秒内不该写); 定时器任务栈余量 {m.group(2) if m else '?'} 字节")
     vol_after = m.group(1) if m else "?"
     check("3 落盘: 写进去的音量对", vol_after == "55", f"volume={vol_after}(应为 55)")
 

@@ -29,11 +29,11 @@ static uint32_t c_msg_color = 0xFFFFFFFF;
 /* 位图变了(设备后端换了一张码)才重画 */
 static void draw_qr(const ui_model_t *m)
 {
-    if (m->prov_qr == s_qr_drawn && m->prov_qr_size == s_qr_size_drawn) return;
-    s_qr_drawn = m->prov_qr;
-    s_qr_size_drawn = m->prov_qr_size;
+    if (m->prov.qr == s_qr_drawn && m->prov.qr_size == s_qr_size_drawn) return;
+    s_qr_drawn = m->prov.qr;
+    s_qr_size_drawn = m->prov.qr_size;
     if (s_canvas_buf == NULL) return;
-    ui_qr_draw((uint16_t *)s_canvas_buf, QR_CANVAS, m->prov_qr, (int)m->prov_qr_size, QR_MODULE_PX);
+    ui_qr_draw((uint16_t *)s_canvas_buf, QR_CANVAS, m->prov.qr, (int)m->prov.qr_size, QR_MODULE_PX);
     lv_obj_invalidate(s_canvas);
 }
 
@@ -67,6 +67,7 @@ static void create(lv_obj_t *root, int w, int h)
     lv_obj_set_style_radius(s_canvas, 0, 0);
     s_canvas_buf = lv_malloc((size_t)QR_CANVAS * QR_CANVAS * sizeof(uint16_t));
     if (s_canvas_buf != NULL) {
+        ui_qr_draw((uint16_t *)s_canvas_buf, QR_CANVAS, NULL, 0, QR_MODULE_PX);   /* 先铺白(与登录页一致) */
         lv_canvas_set_buffer(s_canvas, s_canvas_buf, QR_CANVAS, QR_CANVAS, LV_COLOR_FORMAT_RGB565);
     }
 
@@ -80,15 +81,15 @@ static void refresh(void)
     draw_qr(m);
 
     char line[80];
-    snprintf(line, sizeof(line), "热点  %s", m->prov_ssid);
+    snprintf(line, sizeof(line), "热点  %s", m->prov.ssid);
     ui_util_set_text_if_changed(s_ssid, c_ssid, sizeof(c_ssid), line);
-    snprintf(line, sizeof(line), "密码  %s", m->prov_pass);
+    snprintf(line, sizeof(line), "密码  %s", m->prov.pass);
     ui_util_set_text_if_changed(s_pass, c_pass, sizeof(c_pass), line);
 
-    ui_util_set_text_if_changed(s_msg, c_msg, sizeof(c_msg), m->prov_msg);
+    ui_util_set_text_if_changed(s_msg, c_msg, sizeof(c_msg), m->prov.msg);
     uint32_t color = UI_C_TEXT2;
-    if (m->prov_state == UI_PROV_FAILED) color = UI_C_PRIMARY;     /* 失败原因用红色 */
-    if (m->prov_state == UI_PROV_SUCCESS) color = UI_C_TEXT;
+    if (m->prov.state == UI_PROV_FAILED) color = UI_C_PRIMARY;     /* 失败原因用红色 */
+    if (m->prov.state == UI_PROV_SUCCESS) color = UI_C_TEXT;
     ui_util_set_text_color_if_changed(s_msg, &c_msg_color, color);
 }
 

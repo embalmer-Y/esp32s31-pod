@@ -256,7 +256,7 @@ L0+ pod_events/      全机事件词汇表(纯头文件): 事件号 + 事件类�
 
 - 事件号和事件类型只定义在 `pod_events`(全机共享的词汇表,纯头文件);基础库 `cubecore` 的事件总线内核只认整数事件号,不认识任何业务概念。
 - 普通设置的 NVS 读写只走 `app_kv`(凭据加密容器除外);"最后一次改动 2 秒后写一次"这类策略放在用它的模块里(`app_settings`),存储层不认识"音量"。
-- `app_ui` 只准 include 自家头和 LVGL。
+- `app_ui` 只准 include 自家头和 LVGL。所以界面契约(`ui_model.h` 里的枚举)与事件词汇表是否一致, 只能在装配层断言。
 - `main/` 的文件只准 include 各组件 `include/` 下的公开头和系统头;组件私有的头只有本组件能用。
 - 同层组件之间只准用对方的公开头;向上依赖一律不行;跨层可以跨空层。
 - 新组件先在 `tools/check_layers.py` 的层表登记;新常驻任务先在 `cube_tasks.h` 登记(§4.2);大缓冲先登记 `docs/内存预算表.md`。
@@ -388,7 +388,7 @@ esp-pod/
 | `app_ncm` | L3 | 网易云接口:HTTP 传输与域名选择、登录三接口、歌单接口、歌单缓存、应答取地址 | `app_ncm.h`(登录) `ncm_library.h`(歌单服务) | `ncm` |
 | `app_player` | L3 | 播放器:取地址 → 连 CDN → 读流 → 解码 → 推混音器;预取、淡入淡出、续播。**还是一个任务、一个状态机**,组件内按"网络这一边 / 解码这一边 / 诊断"分文件(2026-11-29),共享的常量、状态与函数在私有的 `player_internal.h` | `app_player.h`(控制、状态、诊断) `player_logic.h`(纯判定,宿主可测) | `player` |
 | `app_session` | L3 | 登录态:二维码登录流程、cookie 落盘、失效处理(新 cookie 罐的"四步确认"走不走下一步是 `session_logic` 里的纯规则) | `app_session.h` | `session` |
-| `app_ui` | L4 | 页面、页面管理器、限时提示、界面数据模型契约 | `app_ui.h` `ui_model.h` | `taskLVGL` |
+| `app_ui` | L4 | 页面、页面管理器(触摸转给当前页)、限时提示、界面数据模型契约(字段按功能分组: 系统 / 网络 / 配网 / 登录 / 歌单 / 播放 / 提示, 页面只读自己那一组)、文本小工具 `ui_text`。界面契约里的枚举与事件词汇表的数值一致性在装配层断言(`main/ui_port_model.c`) | `app_ui.h` `ui_model.h` | `taskLVGL` |
 | `main` + `shell` | L5 | 初始化顺序;显示哪一页;按键语义;音量 / 亮度 / 熄屏;界面模型后端;控制台 | `shell.h` `ui_port_esp.h` | `cli` |
 
 ---

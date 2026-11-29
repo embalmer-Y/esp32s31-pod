@@ -225,9 +225,9 @@ static void poll_cb(lv_timer_t *t)
     if (want != s_shown) show(want);
     if ((unsigned)s_shown < UI_PAGE_COUNT) PAGES[s_shown]->refresh();
     /* 音量提示与页面无关(哪个页面在前台都可能按音量键), 所以在管理器里看 */
-    if (m->volume_seq != c_vol_seq) {
-        c_vol_seq = m->volume_seq;
-        ui_hint_volume(m->volume);
+    if (m->hint.volume_seq != c_vol_seq) {
+        c_vol_seq = m->hint.volume_seq;
+        ui_hint_volume(m->sys.volume);
     }
     ui_hint_poll();
 }
@@ -261,9 +261,10 @@ void ui_pages_create(int h_res, int v_res)
 
 void ui_pages_touch(bool pressed, int x, int y)
 {
-    /* 只喂前台的页面(否则后台的触摸测试页会自己画红点) */
-    if (s_shown == UI_PAGE_TOUCH_TEST && PAGES[UI_PAGE_TOUCH_TEST]->touch != NULL) {
-        PAGES[UI_PAGE_TOUCH_TEST]->touch(pressed, x, y);
+    /* 转给前台的页面(否则后台的触摸测试页会自己画红点); 哪个页面关心触摸由它自己的 touch 决定 ——
+     * 现在只有触摸测试页实现了 touch, 别的页面跟着 LVGL 的输入设备走, 不需要这一份 */
+    if ((unsigned)s_shown < UI_PAGE_COUNT && PAGES[s_shown]->touch != NULL) {
+        PAGES[s_shown]->touch(pressed, x, y);
     }
 }
 

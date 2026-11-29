@@ -624,6 +624,11 @@ cube_player_state_t app_player_state(void)
     return (cube_player_state_t)s_snap.state;
 }
 
+const char *app_player_pf_word(unsigned st)
+{
+    return pf_word(st);
+}
+
 int32_t app_player_index(void)
 {
     return (s_snap.state == CUBE_PLAYER_IDLE) ? -1 : s_snap.index;
