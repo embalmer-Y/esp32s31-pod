@@ -49,7 +49,6 @@ bool app_net_has_credentials(void);
 
 /* STA 是否已获 IP */
 bool app_net_is_up(void);
-esp_err_t app_net_wait_up(int timeout_ms);
 
 /* WiFi 栈是否已就绪(app_net_start 完成; 配网窗口前置) */
 bool app_net_ready(void);

@@ -58,7 +58,6 @@ void app_session_state_text(char *buf, size_t cap);
 int app_session_cookie_version(void);       /* credstore 里那条登录态的版本号; 没有 = 0 */
 bool app_session_store_ready(void);         /* credstore 初始化成功 */
 unsigned app_session_stack_high_water(void);/* 登录态任务做各类动作时的最小栈高水位 */
-const char *app_session_transport(void);    /* 登录接口走哪条路: weapi / 明文 api */
 
 #ifdef __cplusplus
 }

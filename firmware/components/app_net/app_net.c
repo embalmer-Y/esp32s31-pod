@@ -317,16 +317,6 @@ void app_net_prov_guard(bool on)
     }
 }
 
-esp_err_t app_net_wait_up(int timeout_ms)
-{
-    int waited = 0;
-    while (!s_got_ip && waited < timeout_ms) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        waited += 100;
-    }
-    return s_got_ip ? ESP_OK : ESP_ERR_TIMEOUT;
-}
-
 /* ==================== 配网窗口 ==================== */
 
 esp_netif_t *app_net_ap_netif(void)

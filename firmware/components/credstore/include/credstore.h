@@ -13,7 +13,8 @@
  * 携带 expected_version(0=新建); 不匹配返回 CRED_RES_CONFLICT 并回当前值。
  *
  * 层位: L2(DESIGN.md §4.1)。trust/store_crypt/密码学端口都在本组件内。
- * (代码原样搬自 esp-cube; 在 Pod 上【未验证】。)
+ * (代码原样搬自 esp-cube; 2026-11-28 在 Pod 上实测: 登录 cookie 落盘后重启能读回, 见 docs/开发台账.md
+ * 批次 M2-上板。)
  */
 #ifndef CREDSTORE_H
 #define CREDSTORE_H

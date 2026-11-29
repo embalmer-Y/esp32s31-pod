@@ -1,18 +1,20 @@
 /*
- * app_ncm.c —— 网易云音乐客户端实现(请求封装 + 取播放地址 + 二维码登录 + 账号信息)
+ * app_ncm.c —— 网易云音乐客户端实现(登录三接口 + 歌单 / 歌曲 / 取播放地址 + 歌单缓存与 ncm 任务)
  *
  * 搬自 esp-cube 工作区 app_ncm/app_ncm.c(2026-11-28): 去掉搜索(DESIGN.md §1.2 首版不做);
  * cookie 由常驻静态缓冲改为逐次传参(本组件不再持有登录凭据)。M2 加入登录三接口,
- * 响应的解析在 ncm_resp.c(纯 C, 宿主可测)。
+ * M3 加入歌单接口和歌单缓存任务; 响应的解析在 ncm_resp.c(纯 C, 宿主可测)。
+ * (2026-11-29 注: 这个文件现在装着五类职责 —— HTTP 传输与域名选择、设备 id、登录接口、歌单接口、
+ * 歌单缓存任务、调试探测 —— 架构重构的批次 C 把它拆开, 见 docs/开发台账.md 批次"架构重构"。)
  *
  * HTTP 口径:
- *   POST https://interface.music.163.com/weapi/<api>
- *   表单 = weapi(json); 头 = UA(Edge/Chrome) + Referer; 游客无需 cookie。
- *   - 取播放地址: esp-cube 2026-11 在旧 S31 核心板上真机验证(游客态)。
+ *   POST https://interface.music.163.com/<weapi 或明文 api>/<api>
+ *   表单 = weapi(json) 或明文 json; 头 = UA + Referer; 登录后的请求带 cookie 罐。
+ *   - 取播放地址: 2026-11-28 在 Pod 上带登录态实测(明文 api, br=320000 → MP3)。
  *     播放地址剥离 query(vuutv 为网页端校验参数, 非 app 客户端携带会被 CDN 403)。
- *   - 登录三接口(unikey / client/login / account/get): 2026-11-28 用电脑匿名直连验证通过
- *     (tools/ncm_probe.py); 在【板子上】还没验证(DESIGN.md §5.2)——电脑通不等于板子通,
- *     扫码成功后的响应形态更要等用户扫码才知道。
+ *   - 登录三接口(unikey / client/login / account/get): 2026-11-28 先用电脑匿名直连验证
+ *     (tools/ncm_probe.py), 同日在板子上实测走通(用户扫码; 明文 api 版, weapi 版被风控拒绝;
+ *     DESIGN.md §5.2)。
  *
  * 纪律: 日志不打 cookie、不打二维码 key(扫过码之前它等于一张还没签名的登录票)、
  * 不打带签名参数的播放地址。

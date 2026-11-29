@@ -6,24 +6,8 @@
  * 保持 esp_stdio 默认直写路径, 不装 UART 驱动: esp-cube 实测 uart_vfs_dev_use_driver
  * 在 IDF6 控制台上会 vfprintf 递归爆栈)。
  *
- * 命令一览(help):
- *   mem / memcheck / tasks          内存: 预算审计+分域水位 / 堆完整性 / 各任务栈高水位与栈位置
- *   batt                            电池/充电读数(直读 PMIC; VBUS 电压可当"屏幕电流表")
- *   rtc | rtcset <unix秒>           RTC/系统时间 | 断网校时
- *   key [sim <power|bottom> <click|long>]   底部按键与熄屏状态 | 模拟一次按键(发与真按键同一个事件)
- *   tp | tplog <0|1>                读一拍触摸(原始坐标+屏幕坐标) | 触摸边沿日志开关
- *   tone [Hz] [ms] [音量%]          耳机测试音(走完整播放链路; 默认 440 2000 30)
- *                                  末尾加 "fade <第几ms> <淡出ms>": 放到那儿时由混音器淡出后停(核对停声淡出, 不联网)
- *   audio | dac                     音频链路状态 | 读 DAC 寄存器
- *   vol <0-100> | bl <0-100>        音量 | 亮度(持 LVGL 锁)
- *   disp ...                        显示直写排查(main/display_debug.c)
- *   ls | sdretry | sdprobe | sdrd | sdtest   SD 卡
- *   prov | prov start | prov stop   配网窗口(状态 / 开窗 / 关窗)
- *   page <touch|prov|net|auto>      调试: 强制显示某一页(auto = 交还给自动流程)
- *   net [forget|dummy]             WiFi 链路(热点名/信号/IP)与凭据有无 | 忘掉已存的 WiFi | 存假凭据(自检)
- *   scan                            扫描周边 WiFi(验证配网窗口期的扫描; 不打热点名)
- *   login | login refresh | login logout   网易云登录态(状态 / 刷新二维码 / 退出登录)
- *   reboot                          软复位
+ * 命令一览以 `help` 的输出为准(分发在文件末尾的 handle_line; 这里不再抄一份 —— 2026-11-29 之前
+ * 这里维护过一份, 已经和 help 漂移: 漏了 ncm / play / shot / utree / rec / pgrab / tap / drag / net diag)。
  *
  * 纪律: 任何命令不得输出 cookie、WiFi 密码、带签名参数的播放地址。
  */
@@ -76,13 +60,6 @@
 #include "app_player.h"
 #include "app_session.h"
 #include "flow.h"
-
-/* main/ui_port_esp.c */
-extern esp_err_t ui_port_touch_sample(drv_touch_sample_t *out);
-extern esp_err_t ui_port_touch_inject(int x0, int y0, int x1, int y1, int dur_ms);
-extern void ui_port_touch_log(bool on);
-extern bool ui_port_touch_log_enabled(void);
-extern uint32_t ui_port_touch_fail_count(void);
 
 static const char *TAG = "cli";
 
@@ -382,8 +359,6 @@ static void cmd_sdrd(char *arg)
            bad ? " (读错误!)" : "");
 }
 
-/* ==================== 命令分发 ==================== */
-
 /* ==================== 配网 / 页面 / 网络 ==================== */
 
 static void cmd_prov(char *arg)
@@ -409,7 +384,7 @@ static void cmd_prov(char *arg)
 static void cmd_page(char *arg)
 {
     if (arg == NULL) {
-        printf("  用法: page <touch|prov|net|login|auto>\n");
+        printf("  用法: page <touch|prov|net|login|home|auto>\n");
         return;
     }
     printf("  page %s: %s\n", arg, esp_err_to_name(flow_debug_page(arg)));

@@ -32,9 +32,9 @@
 > **按键与设置**(2026-11-29): 用户定稿按键语义(§2、§9.2): 电源键短按 = 音量 +5%, 底部按键短按 = 音量 −5%, 底部按键长按 = 亮屏 / 熄屏,
 > 电源键长按 = 开关机(硬件)。**已实现, 语义这一层在板上用"模拟按键"验过**(发与真按键同一个事件, `tools/keys_check.py` 17 项 0 失败):
 > 音量每次 ±5、到 0 / 100 停住; 音量 / 亮度存 NVS(最后一次改动 2 秒后写一次, 重启后保持); 熄屏时播放不断、触摸不起作用, 亮屏后整屏
-> 重画; 连续亮灭 10 次正常; 音量提示条与原来的提示合成一套(截屏核对)。**要人手的还没验**: 真按键的硬件那一段(底部按键的消抖、
-> 电源管理芯片的电源键中断)、屏幕是不是真的黑了(USB 电压旁证分不出熄屏前后, §9.1)、长按电源键真的关机、熄屏省多少电。
-> 见 `docs/开发台账.md` 批次"按键与设置"。
+> 重画; 连续亮灭 10 次正常; 音量提示条与原来的提示合成一套(截屏核对)。**用户上手实测(2026-11-29): 按键功能正常**
+> (用户原话"已经测试过按键功能, 确认正常"; 没有逐项说明)。**用户没有逐项确认、我这边也验不了的**: 长按电源键真的关机后
+> 设置还在不在、熄屏省多少电(USB 电压旁证分不出熄屏前后, §9.1)。见 `docs/开发台账.md` 批次"按键与设置"。
 > 实现细节、每批改动、实测结果与偏离记录见 `docs/开发台账.md`; 内存数字见 `docs/内存预算表.md`;
 > 第三方许可见 `docs/vendor-licenses.md`。实现与本文不符时以本文为准: 要偏离先改本文(已更正处见 §4.2/§4.4/§4.5 的标注)。
 > **已定**(2026-11-28, 用户): 登录 = 二维码; 配网 = 网页; 接网易云 = 设备直连(方案 A); 许可 = AGPL-3.0;
@@ -226,19 +226,40 @@ GB2312 的符号区、数码区、平 / 片假名、希腊字母、西里尔字�
 
 ## 4. 系统架构
 
-### 4.1 分层
+### 4.1 分层与模块
 
-沿用 esp-cube 的分层做法(规则见 esp-cube `docs/06`, 有脚本 `tools/check_layers.py` 可自动校验):
-**下层不认识上层, 跨模块通信用事件总线**。
+沿用 esp-cube 的分层做法(规则由 `tools/check_layers.py` 自动校验):**下层不认识上层**。
 
 ```
-L5  main/            装配: 初始化顺序、失败降级、CLI、显示句柄注入
+L5  main/            装配(main.c: 只做初始化顺序与失败域) + shell(应用控制器) + 控制台
 L4  app_ui/          LVGL 页面(只依赖 ui_model.h 契约和 LVGL)
 L3  app_ncm/  app_player/  app_session/   网易云接口 · 播放器 · 登录态
-L2  app_net/  app_prov_web/  app_audio/  app_storage/  credstore/  app_board/
+L2  app_net/  app_prov_web/  app_audio/  app_storage/  app_board/  credstore/  app_kv/
 L1  drv_display/  drv_touch/  drv_audio/  drv_board/
-L0  cubecore/  boardcfg/  minimp3/
+L0  cubecore/  boardcfg/  minimp3/  qrcodegen/     基础库(与产品无关)
+L0+ pod_events/      全机事件词汇表(纯头文件): 事件号 + 事件类型 + 各模块共享的枚举
 ```
+
+**模块之间怎么说话**(2026-11-29 定; 是这一轮架构重构的依据):
+
+| 要做的事 | 用什么 | 例子 |
+|---|---|---|
+| 通知别人"我的状态变了" | 事件总线(`cube_event_publish`) | 登录态变化 → 界面模型、歌单组件 |
+| 请另一个模块办事 | 它的公开接口(内部转给它的任务去做) | 播放器请歌单组件取地址 |
+| 读另一个模块的数据 | 它的只读快照接口 | 界面按序号取一首歌 |
+| 模块自己内部 | 状态只归它的任务所有,别的任务只投队列 / 置标志 | 歌单数组只由歌单任务改 |
+
+**规则**:
+
+- 事件号和事件类型只定义在 `pod_events`(全机共享的词汇表,纯头文件);基础库 `cubecore` 的事件总线内核只认整数事件号,不认识任何业务概念。
+- `app_ui` 只准 include 自家头和 LVGL。
+- `main/` 的文件只准 include 各组件 `include/` 下的公开头和系统头;组件私有的头只有本组件能用。
+- 同层组件之间只准用对方的公开头;向上依赖一律不行;跨层可以跨空层。
+- 新组件先在 `tools/check_layers.py` 的层表登记;新常驻任务先在 `cube_tasks.h` 登记(§4.2);大缓冲先登记 `docs/内存预算表.md`。
+- 脚本校验的不只是 include:组件 include 了谁的头,CMake 的 `REQUIRES` 里就必须声明谁。
+
+> 2026-11-28 的初稿把事件类型和业务任务的登记都放在 `cubecore`,装配层也不受约束。2026-11-29 的架构重构
+> 把它们分开,原因和过程见 `docs/开发台账.md` 批次"架构重构"。功能行为、任务参数、缓冲大小、NVS 里的键都不变。
 
 ### 4.2 任务(初值, 以实测高水位为准)
 
@@ -296,6 +317,8 @@ esp_hls_stream、esp_codec_dev、esp_efc_codec、network_provisioning(官方配�
 
 ### 4.5 目录规划
 
+(2026-11-29 按架构重构的目标更新; 重构分批进行, 每完成一批这里就是现状。各文件属于哪一批见 `docs/开发台账.md` 批次"架构重构"。)
+
 ```
 esp-pod/
 ├── DESIGN.md
@@ -303,30 +326,61 @@ esp-pod/
 ├── docs/                        开发台账 / 内存预算表 / vendor-licenses.md
 ├── firmware/
 │   ├── CMakeLists.txt  partitions.csv  sdkconfig.defaults(.esp32s31)
-│   │   idf_component.yml —— 实际放在 main/ 下(更正于 2026-11-28: IDF v6.1.1 的组件管理器
-│   │   只认组件目录里的清单, 根目录的被忽略)
-│   ├── main/                    main.c(装配)  flow.c(启动流程)  cli.c  ui_port_esp.c  display_debug.c  audio_test.c  Kconfig
+│   │   idf_component.yml —— 在 main/ 下(IDF v6.1.1 的组件管理器只认组件目录里的清单)
+│   ├── main/                    L5 装配层
+│   │   main.c                   初始化顺序与失败域(只有这个)
+│   │   shell.c  shell.h         应用控制器: 显示哪一页、按键语义、音量 / 亮度 / 熄屏的入口
+│   │   ui_port_model.c          事件 → 界面数据模型(单写者)、每秒节拍
+│   │   ui_port_ctl.c            ui_ctl_* 控制请求 → 转给各模块
+│   │   ui_port_display.c        熄屏 / 亮屏 / 亮度、统一的界面锁封装
+│   │   ui_port_touch.c          触摸输入设备 + 调试注入
+│   │   cli.c                    控制台内核 + 命令表(help 由表生成)
+│   │   cli_xfer.c               数据块经 USB 送出(截屏 / 录音 / 抓取共用)
+│   │   cli_board.c  cli_net.c  cli_service.c  cli_capture.c    命令: 板级 / 网络与登录 / 歌单与播放 / 截屏与注入
+│   │   display_debug.c  audio_test.c  sd_bench.c  mem_budget.c  Kconfig.projbuild  idf_component.yml
 │   └── components/
-│       ├── boardcfg/            【已有】引脚(只留 Pod 一块板)
-│       ├── qrcodegen/           【新】二维码编码器(vendored, MIT, 原样拷贝)
-│       ├── drv_display/         【已有】只留 QSPI 后端
-│       ├── drv_touch/           【已有】
-│       ├── drv_audio/           【已有】只留 CS43131 后端(播放; 不含麦克风)
-│       ├── drv_board/  app_board/   【已有】电源 / RTC / 按键(IMU 已裁); app_board 含 RTC 时间桥,
-│       │                            SNTP 校时在 app_net(原在 esp-cube 助理业务文件里, 2026-11-28 拆出)
-│       ├── cubecore/            【已有】事件总线、环形缓冲、PSRAM、重采样  +  【新】二维码打包(cube_qr, M2)
-│       ├── app_net/             【已有】WiFi 管理
-│       ├── app_prov_web/        【新】SoftAP 网页配网
-│       ├── app_audio/  minimp3/ 【已有】混音器、MP3 解码
-│       ├── app_ncm/             【已有】weapi 加密、取址  +  【新】登录三接口与响应解析(M2)、歌单(M3, 设备直连); 搜索不搬(§1.2)
-│       ├── app_session/         【新】网易云登录态: 二维码登录的判定逻辑与执行、cookie 落盘(M2)
-│       ├── app_player/          【新】参照旧实现重写
-│       ├── credstore/           【已有】凭据加密存储(加密容器、信任区、密码学端口都收在本组件内)
-│       ├── app_storage/         【已有】SD 卡(开机即挂载)
-│       ├── app_ui/              【新】页面(配网 / 登录 / 主页 / 播放; 画二维码的 ui_qr_draw.c 单独成文件)  +  【已有】LVGL 绑定、字库、触摸接入
-└── tools/                       s31pod_console.py、烧录脚本、check_layers、host_tests、gen_lv_font、prov_web_sim(配网页模拟器)、
-                                 qr_decode_check(二维码解码验证)、ncm_probe(网易云接口口径探测: 电脑上匿名直连, 不用板子和账号)
+│       ├── pod_events/          【新】全机事件词汇表(纯头文件)
+│       ├── cubecore/            【已有】事件总线内核、环形缓冲、重采样、PCM 斜坡、PSRAM、任务登记表
+│       │                        【新】限频日志 cube_log、小工具 cube_util(安全清零 / UTF-8 截断 / 夹取)
+│       ├── boardcfg/  minimp3/  qrcodegen/
+│       ├── drv_display/  drv_touch/  drv_audio/  drv_board/     L1
+│       ├── app_kv/              【新】NVS 键值存储 + 延迟落盘(音量 / 亮度 / WiFi 凭据 / 设备 id 都走它)
+│       ├── app_net/             STA 连接 / 凭据 / 热点与扫描
+│       ├── app_prov_web/        配网窗口生命周期 / 内置网页服务 / 判定逻辑 / 网页
+│       ├── app_audio/           混音器
+│       ├── app_storage/  app_board/  credstore/
+│       ├── app_ncm/             HTTP 传输 / 登录接口 / 歌单接口 / 歌单缓存与任务 / 调试探测 / 响应解析 / weapi
+│       ├── app_player/          任务与命令 / 读流与缓冲 / 解码 / 诊断 / 判定逻辑
+│       ├── app_session/         登录态任务 / 凭据存取 / 判定逻辑
+│       └── app_ui/              页面管理器、各页面、界面数据模型、文本工具、图标、二维码绘制、字库
+└── tools/                       s31pod_console.py、s31pod_flash.sh、check_layers、mem_budget_check、host_tests、
+                                 gen_lv_font、prov_web_sim、qr_decode_check、ncm_probe、
+                                 player_check / audio_gain_check(播放器验证)、keys_check(按键验证)、
+                                 refactor_check(重构期间的基线对比)
 ```
+
+### 4.6 模块清单与职责
+
+每个模块一行:它管什么、对外是哪个头文件、它拥有的常驻任务。细节与验证状态见台账。
+
+| 模块 | 层 | 职责 | 对外接口(公开头) | 任务 |
+|---|---|---|---|---|
+| `pod_events` | L0+ | 全机事件词汇表:事件号、事件类型、各模块共享的枚举。**只有头文件** | `pod_events.h` | — |
+| `cubecore` | L0 | 事件总线内核(订阅 / 发布)、环形缓冲、重采样、PCM 增益斜坡、PSRAM 懒分配、任务参数登记表、限频日志、小工具。**不含任何业务概念** | `cube_*.h` | — |
+| `boardcfg` | L0 | 板级引脚与常量 | `board_pins.h` | — |
+| `drv_display` / `drv_touch` / `drv_audio` / `drv_board` | L1 | 面板 / 触摸芯片 / DAC 与 I2S / PMIC 与 RTC 的寄存器级驱动 | `drv_*.h` | — |
+| `app_kv` | L2 | NVS 键值读写 + "最后一次改动 2 秒后写一次、可立即保存"的延迟落盘 | `app_kv.h` | 落盘在 `esp_timer` 任务上做 |
+| `app_net` | L2 | WiFi 连接与断线重连、SNTP、凭据存取、热点开关、扫描、试连 | `app_net.h` | 库自建 |
+| `app_prov_web` | L2 | 配网窗口:热点 + 内置网页 + 提交试连 + 关窗 | `app_prov_web.h` | `prov`(窗口期) |
+| `app_audio` | L2 | 混音器:多音源混合、预填充、音量、停声淡出 | `audio_mixer.h` | `mixer` |
+| `app_storage` | L2 | SD 卡挂载与读写(缓存预留给以后) | `app_storage.h` | `sdmount`(瞬态) |
+| `app_board` | L2 | 板级监测:按键消抖、PMIC 中断、电池轮询、RTC 时间桥 → 事件 | `app_board.h` | `board` |
+| `credstore` | L2 | 凭据加密容器、信任区、密码学端口 | `credstore.h` | —(只由登录态任务调用) |
+| `app_ncm` | L3 | 网易云接口:HTTP 传输与域名选择、登录三接口、歌单接口、歌单缓存、应答取地址 | `app_ncm.h`(登录) `ncm_library.h`(歌单服务) | `ncm` |
+| `app_player` | L3 | 播放器:取地址 → 连 CDN → 读流 → 解码 → 推混音器;预取、淡入淡出、续播 | `app_player.h` | `player` |
+| `app_session` | L3 | 登录态:二维码登录流程、cookie 落盘、失效处理 | `app_session.h` | `session` |
+| `app_ui` | L4 | 页面、页面管理器、限时提示、界面数据模型契约 | `app_ui.h` `ui_model.h` | `taskLVGL` |
+| `main` + `shell` | L5 | 初始化顺序;显示哪一页;按键语义;音量 / 亮度 / 熄屏;界面模型后端;控制台 | `shell.h` `ui_port_esp.h` | `cli` |
 
 ---
 
@@ -564,7 +618,7 @@ esp-cube 仓库: `/home/emb/project/esp-cube`。"验证状态"指 2026-11-27/28 
 |---|---|---|---|---|
 | 引脚与板级常量 | `firmware/components/boardcfg/`(`board_pins_s31_pod.h`、`board_config.h`、`board_pins.h`) | 全部 GPIO 号、I2C 地址、内存大小等 | 已验证 | 只留 Pod 一块板, 删掉另两块板的头和分派逻辑 |
 | 电源 / RTC / IMU / 底部按键 | `firmware/components/drv_board/`(AXP2101、PCF85063、QMI8658、`rtc_time.c`) | I2C0 系统总线; 读电量、电压、充电状态、电源键事件; RTC 读写 | 读数全部正常(RTC 写入读回、IMU 配置读回一致) | 自写寄存器驱动, 许可干净。**PMIC 以只读为主**, 不要写电源轨和充电寄存器。IMU 本项目用不上, 可以裁掉 |
-| 板级监测服务 | `firmware/components/app_board/`(含纯 C 的 `board_logic.c` 和宿主测试) | 20ms 节拍: 按键消抖、电源键中断、电池轮询 → 事件 | 编译和宿主测试通过; 按键的**语义层**2026-11-29 用模拟事件在板上验过(`main/keys.c`), **硬件那一段(真按键、电源键中断)没有人手实测过** | 判定规则是纯 C, 可继续在电脑上做单元测试 |
+| 板级监测服务 | `firmware/components/app_board/`(含纯 C 的 `board_logic.c` 和宿主测试) | 20ms 节拍: 按键消抖、电源键中断、电池轮询 → 事件 | 编译和宿主测试通过; 按键的**语义层**2026-11-29 用模拟事件在板上验过(`main/keys.c`); 同日**用户上手实测按键功能正常**(真按键、电源键中断这一段) | 判定规则是纯 C, 可继续在电脑上做单元测试 |
 | 显示 | `firmware/components/drv_display/drv_display_qspi.c` + 组件 esp_lcd_co5300 | CO5300 面板初始化、亮度、帧输出 | **用户目视已出画面**(彩条、启动动画正常) | ① 初始化表用"原厂顺序"那张(`BOARD_LCD_INIT_SEQ_STOCK=1`); ② esp-cube 最后验证的镜像带着"开机停 3 秒"的调试开关, **不带停顿的启动还没在 Pod 上验证过**, esp-pod 第一次上板要专门看这一点; ③ P4 的 DSI 后端和单线自检不要搬 |
 | 显示调试命令 | `firmware/main/display_debug.c` `.h` | CLI `disp`: 彩条 / 纯色 / 亮度 / 开关显示 / 原始面板命令 | 已验证, 排查屏幕问题时很有用 | 只在调试构建编译 |
 | 触摸 | `firmware/components/drv_touch/`(`drv_touch.c` + `esp_lcd_touch_cst820.c`, Apache-2.0) | CST820 驱动 | 初始化通过("cst820 up"); **触摸坐标、方向、手势都没有人手验证过** | esp-pod 全靠触摸, 这块要在第一个里程碑里优先验证 |
@@ -573,7 +627,10 @@ esp-cube 仓库: `/home/emb/project/esp-cube`。"验证状态"指 2026-11-27/28 
 
 ### 7.2 系统基础
 
-| 资源 | esp-cube 路径 | 作用 | 验证状态 | 搬运注意 |
+> (2026-11-29 注: 下表的"路径"和"验证状态"是**搬运前**在 esp-cube 里的情况, 不是 esp-pod 的现状。
+> esp-pod 上的现状看本文件的状态头、§4.6 的模块清单和 `docs/开发台账.md`。)
+
+| 资源 | esp-cube 路径 | 作用 | 验证状态(搬运时) | 搬运注意 |
 |---|---|---|---|---|
 | 公共基础设施 | `firmware/components/cubecore/` | 事件总线 `cube_event_bus`、环形缓冲 `cube_ringbuf`、重采样 `cube_resampler`、PSRAM 懒分配 `cube_psram.h`、任务登记规范 `cube_tasks.h` | 长期在用, 多数有宿主测试 | `cube_fft` 不需要 |
 | WiFi 管理 | `firmware/components/app_net/app_net.c` | 连接、指数退避重连、状态事件 | 协议栈起来、重连逻辑正常; **还没连过真实的 WiFi**(一直用占位 SSID) | |
@@ -671,11 +728,12 @@ AI 伙伴的业务组件(`app_ai_session`、`app_soul`、`app_voice`、`speech_p
    真机验证、cookie 加密保存、登录态失效处理;(可选)配网页里的手动登录兜底。
 5. **"我喜欢的音乐"**: 歌单和歌曲详情接口、分页、缓存。(2026-11-28 M3: 接口、一次拿全的 id、分批详情、边载入边显示 —— **已做**; 落盘缓存没做)
 6. **播放器**: 播放队列、取地址、预取、读流解码、不可播跳过、断线续播。(2026-11-28 M3: 按列表顺序播、取地址、读流解码、
-   不可播跳过、断线 / 暂停续播 —— **已做并板上验证**; "剩余 15 秒时预取下一首的地址"**没做**: 实测换歌间隔只有 0.6 秒, 等真嫌慢再做)
+   不可播跳过、断线 / 暂停续播 —— **已做并板上验证**; 预取 2026-11-29 改定并**已做**: 当前歌还剩 5 秒时取下一首的地址并开始下载,
+   放完直接接上, §5.4)
 7. **界面**: 四个页面、列表复用、迷你播放条、全屏播放页、toast、电量显示。(2026-11-28 M3: 主页、8 个复用的行、迷你播放条、
    toast、骨架屏 —— **已做**; 全屏播放页、电量、设置菜单归 M4)
 8. **封面图**: 下载、JPEG 解码、缓存。
-9. **持久化与按键语义**: 音量、亮度、上次播放位置、底部按键和电源键的行为。(2026-11-29: 按键语义、音量 / 亮度持久化、熄屏 / 亮屏、音量提示**已实现**; 上次播放位置没做。板上用"模拟按键"验了语义这一层, 真按键没有人手试过 —— 见 `docs/开发台账.md` 批次"按键与设置")
+9. **持久化与按键语义**: 音量、亮度、上次播放位置、底部按键和电源键的行为。(2026-11-29: 按键语义、音量 / 亮度持久化、熄屏 / 亮屏、音量提示**已实现**, 用户上手实测按键功能正常; 上次播放位置没做 —— 见 `docs/开发台账.md` 批次"按键与设置")
 
 ---
 
