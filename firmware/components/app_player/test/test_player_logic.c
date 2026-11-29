@@ -13,7 +13,9 @@
  * 覆盖: 取到的地址能不能播(mp3 / 没写格式 / FLAC / 没地址 / 试听片段)、下一首(列表循环、
  * 无效序号、空表)、上一首(回到开头 / 上一首 / 边界 / 循环 / 空表)、连着跳过的上限、重试等待、
  * 地址过期判定(含边界、没给有效期)、续播定位点(空、各处查询、环形覆盖后的行为)、已播帧数、
- * Range 请求头。
+ * Range 请求头; 2026-11-29 加: 还剩多久怎么估(按字节折算 / 标签修正 / 按歌曲时长 / 算不出来 / 大数)、
+ * 提前量的边界、预取时播不了怎么往后找(循环 / 上限 / 只有一首)、结尾淡出(线性 / 只降不升 / 下限)、
+ * 起播淡入、给一段 PCM 乘斜坡增益(恒定 / 0→1 / 1→0 / 不衰减时逐样本不动)。
  */
 #include <stdio.h>
 #include <string.h>
@@ -189,6 +191,192 @@ static void test_played_and_range(void)
     CHECK(!player_range_header(NULL, 32, 1), "Range: 输出为空 → 假");
 }
 
+static void test_remaining(void)
+{
+    /* 一首 320k 的歌: 40 字节 / 毫秒。开头 5,000 字节标签, 音频 10,000,000 字节(250 秒) */
+    const uint64_t tag = 5000, audio = 10000000;
+    player_progress_t p;
+    memset(&p, 0, sizeof(p));
+    p.file_size = tag + audio;
+    p.first_frame = tag;
+    p.dec_bytes = tag + 4000000;                    /* 解了 100,000 毫秒的音频 */
+    p.out_frames = 48000ULL * 100;
+    CHECK(player_remaining_ms(&p, 48000) == 150000, "有大小: 剩 6,000,000 字节 = 150,000 毫秒");
+
+    p.first_frame = 0;                              /* 把标签也算成音频字节(没有修正) */
+    CHECK(player_remaining_ms(&p, 48000) < 150000, "标签算进去会估少一点(所以要先找到第一帧)");
+
+    p.first_frame = tag;
+    p.dec_bytes = p.file_size;
+    CHECK(player_remaining_ms(&p, 48000) == 0, "解到文件末尾: 0");
+    p.dec_bytes = p.file_size + 12345;
+    CHECK(player_remaining_ms(&p, 48000) == 0, "解过了文件末尾(大小不准): 0");
+
+    p.dec_bytes = tag + 40000;                      /* 才解了 1 秒: 样本太少 */
+    p.out_frames = 48000;
+    CHECK(player_remaining_ms(&p, 48000) == -1, "解出不足 2 秒、没有时长: 算不出来");
+    p.duration_ms = 240000;
+    CHECK(player_remaining_ms(&p, 48000) == 239000, "解出不足 2 秒、有时长: 时长 − 已解出的时间");
+
+    memset(&p, 0, sizeof(p));                       /* 没有大小, 有时长 */
+    p.duration_ms = 240000;
+    p.out_frames = 48000ULL * 60;
+    CHECK(player_remaining_ms(&p, 48000) == 180000, "没有大小: 时长 − 已解出的时间");
+    p.out_frames = 48000ULL * 300;
+    CHECK(player_remaining_ms(&p, 48000) == 0, "已解出的比时长还长: 0(不是负数)");
+
+    memset(&p, 0, sizeof(p));
+    CHECK(player_remaining_ms(&p, 48000) == -1, "大小和时长都没有: 算不出来");
+    CHECK(player_remaining_ms(NULL, 48000) == -1, "NULL: 算不出来");
+    p.file_size = 1000000;
+    CHECK(player_remaining_ms(&p, 0) == -1, "采样率为 0(防御): 算不出来");
+
+    /* 大数不溢出: 40 分钟的歌(96,000,000 字节), 解到一半 */
+    p.file_size = 96000000;
+    p.first_frame = 0;
+    p.out_frames = 48000ULL * 1200;
+    p.dec_bytes = 48000000;
+    CHECK(player_remaining_ms(&p, 48000) == 1200000, "40 分钟的歌解到一半: 还剩 1,200,000 毫秒");
+}
+
+static void test_lead_window(void)
+{
+    CHECK(player_in_lead_window(5000, 5000), "正好 5 秒: 到了");
+    CHECK(player_in_lead_window(4999, 5000), "4,999 毫秒: 到了");
+    CHECK(player_in_lead_window(0, 5000), "放完了: 到了");
+    CHECK(!player_in_lead_window(5001, 5000), "5,001 毫秒: 还没到");
+    CHECK(!player_in_lead_window(-1, 5000), "算不出来: 不动手");
+}
+
+static void test_prefetch_next(void)
+{
+    int32_t t = 1;
+    CHECK(player_prefetch_next(&t, 0, 5, 0) && t == 2, "第 1 首播不了 → 预取第 2 首");
+    t = 4;
+    CHECK(player_prefetch_next(&t, 1, 5, 0) && t == 0, "末尾的下一首播不了 → 绕到开头(不是当前歌)");
+    CHECK(!player_prefetch_next(&t, 1, 5, 0) && t == 0, "再往后是正在播的这首: 不找了, 序号不动");
+    t = 4;
+    CHECK(!player_prefetch_next(&t, 0, 5, 0) && t == 4, "末尾的下一首正好是正在播的第 0 首: 不找了");
+    t = 1;
+    CHECK(!player_prefetch_next(&t, 0, 1, 0) && t == 1, "歌单里只有一首: 不预取自己");
+    CHECK(!player_prefetch_next(&t, 0, 5, PLAYER_MAX_SKIPS) && t == 1, "连着跳过到上限: 不找了");
+    CHECK(player_prefetch_next(&t, 0, 5, PLAYER_MAX_SKIPS - 1) && t == 2, "差一首到上限: 还能找");
+    CHECK(!player_prefetch_next(NULL, 0, 5, 0), "NULL: 假");
+    t = 0;
+    CHECK(!player_prefetch_next(&t, -1, 0, 0) && t == 0, "空歌单: 假, 序号不动");
+}
+
+static void test_fade_out(void)
+{
+    const uint32_t lead = 5000;
+    player_fade_out_t f = { false, 32767 };
+    CHECK(player_fade_out_step(&f, 100, lead, 0) == 32767, "没开始: 一直不衰减");
+    CHECK(player_fade_out_step(NULL, 100, lead, 0) == 32767, "NULL: 不衰减");
+    player_fade_out_begin(NULL);
+
+    player_fade_out_begin(&f);
+    CHECK(f.on && f.gain_q15 == 32767, "开始: 满增益");
+    CHECK(player_fade_out_step(&f, 5000, lead, 0) == 32767, "还剩 5 秒: 不衰减");
+    CHECK(player_fade_out_step(&f, 2500, lead, 0) == 16384, "还剩 2.5 秒: 一半");
+    CHECK(player_fade_out_step(&f, 0, lead, 0) == 0, "放完: 0");
+    CHECK(player_fade_out_step(&f, -1, lead, 0) == 0, "算不出来(已开始): 按 0");
+
+    player_fade_out_begin(&f);
+    CHECK(player_fade_out_step(&f, 1000, lead, 0) == 6553, "还剩 1 秒: 20%");
+    CHECK(player_fade_out_step(&f, 4000, lead, 0) == 6553, "剩余时间估多了(歌比想的长): 停在原地, 不回升");
+    CHECK(player_fade_out_step(&f, 3000, lead, 0) == 6553, "还是比开始时高: 继续停");
+    CHECK(player_fade_out_step(&f, 500, lead, 0) == 3277, "降到比当前低了: 跟着降");
+    CHECK(player_fade_out_step(&f, 0, 0, 0) == 0, "lead 为 0(防御): 放完就是 0");
+
+    player_fade_out_begin(&f);
+    CHECK(player_fade_out_step(&f, 100, lead, 655) == 655, "数据没收完: 停在下限(2%)");
+    CHECK(player_fade_out_step(&f, 0, lead, 655) == 655, "估计说放完了, 但结尾没确定: 仍是下限");
+    CHECK(player_fade_out_step(&f, 0, lead, 0) == 0, "收完了(下限 0): 降到 0");
+    CHECK(player_fade_out_step(&f, 4000, lead, 0) == 0, "已经到 0: 不回升");
+    player_fade_out_begin(&f);
+    CHECK(player_fade_out_step(&f, 2500, lead, -5) == 16384, "下限为负(防御): 当 0");
+
+    CHECK(!player_in_lead_window(6000, lead), "还剩 6 秒: 不该开始淡出");
+    CHECK(player_in_lead_window(5000, lead), "还剩 5 秒: 该开始了");
+}
+
+static void test_end_frame(void)
+{
+    /* 解到第 720,000 帧(15 秒), 估计还剩 5,000 毫秒: 结尾在第 960,000 帧 */
+    uint64_t end = player_song_end_frame(720000, 5000, 48000);
+    CHECK(end == 960000, "结尾帧号 = 当前帧 + 剩余毫秒 × 48");
+    CHECK(player_frame_remain_ms(end, 720000, 48000) == 5000, "现在这一帧: 还剩 5,000 毫秒");
+    CHECK(player_frame_remain_ms(end, 720000 + 1254, 48000) == 4973, "一帧(1254 帧 = 26.125 毫秒)之后: 还剩 4,973 毫秒");
+    CHECK(player_frame_remain_ms(end, 960000 - 480, 48000) == 10, "结尾前 10 毫秒");
+    CHECK(player_frame_remain_ms(end, 960000, 48000) == 0, "结尾那一帧: 0");
+    CHECK(player_frame_remain_ms(end, 970000, 48000) == 0, "过了结尾: 0(不是负数)");
+    CHECK(player_song_end_frame(720000, 0, 48000) == 0 && player_song_end_frame(720000, -1, 48000) == 0,
+          "没有估计(0 / 负数): 结尾帧号是 0");
+    CHECK(player_frame_remain_ms(0, 720000, 48000) == 0, "没有结尾帧号: 0");
+    /* 同一圈里连着解 40 帧: 每一帧的剩余时间都要各减各的 */
+    uint64_t f = 720000;
+    int64_t first = player_frame_remain_ms(end, f, 48000), last = first;
+    for (int i = 0; i < 40; i++) { f += 1254; last = player_frame_remain_ms(end, f, 48000); }
+    CHECK(first - last == 1045, "连解 40 帧(每帧 1254 帧 = 26.125 毫秒): 剩余时间少了 40 × 26.125 = 1,045 毫秒");
+}
+
+static void test_fade_in(void)
+{
+    const uint64_t len = 48 * 300;                  /* 300 毫秒 */
+    player_fade_in_t fi = { false, 0, 0 };
+    CHECK(player_fade_in_gain(&fi, 12345) == 32767, "没开: 不衰减");
+    CHECK(player_fade_in_gain(NULL, 1) == 32767, "NULL: 不衰减");
+    player_fade_in_begin(NULL, 0, len);
+
+    player_fade_in_begin(&fi, 1000, len);
+    CHECK(fi.on, "开了");
+    CHECK(player_fade_in_gain(&fi, 999) == 0, "起点之前: 0");
+    CHECK(player_fade_in_gain(&fi, 1000) == 0, "起点: 0");
+    CHECK(player_fade_in_gain(&fi, 1000 + len / 2) == 16383, "一半: 一半");
+    CHECK(player_fade_in_gain(&fi, 1000 + len - 1) < 32767, "最后一帧: 还差一点");
+    CHECK(player_fade_in_gain(&fi, 1000 + len) == 32767, "斜坡之后: 不衰减");
+
+    player_fade_in_begin(&fi, 1000, 0);
+    CHECK(!fi.on && player_fade_in_gain(&fi, 1000) == 32767, "长度为 0: 等于没开");
+}
+
+static void test_apply_gain(void)
+{
+    int16_t pcm[8] = { 10000, -10000, 32767, -32768, 1, -1, 20000, -20000 };
+    int16_t keep[8];
+    memcpy(keep, pcm, sizeof(pcm));
+
+    player_apply_gain(pcm, 4, 32767, 32767);
+    CHECK(memcmp(pcm, keep, sizeof(pcm)) == 0, "两头都不衰减: 一个样本不动");
+    player_apply_gain(pcm, 4, 40000, 40000);
+    CHECK(memcmp(pcm, keep, sizeof(pcm)) == 0, "增益超过 1(防御): 也当不衰减");
+    player_apply_gain(NULL, 4, 0, 0);
+    player_apply_gain(pcm, 0, 0, 0);
+
+    player_apply_gain(pcm, 4, 16384, 16384);
+    CHECK(pcm[0] == 5000 && pcm[1] == -5000, "恒定一半: 样本减半");
+    CHECK(pcm[2] == 16383 && pcm[3] == -16384, "恒定一半: 满幅样本(负的向负方向取整)");
+    CHECK(pcm[4] == 0 && pcm[5] == -1 && pcm[6] == 10000 && pcm[7] == -10000,
+          "恒定一半: 其余样本(−1 的一半向负取整成 −1, 只有 1 LSB)");
+
+    memcpy(pcm, keep, sizeof(pcm));
+    int16_t big[200];
+    for (int i = 0; i < 200; i++) big[i] = 32767;
+    player_apply_gain(big, 100, 0, 32767);
+    CHECK(big[0] == 0 && big[1] == 0, "斜坡 0 → 1: 第 0 帧是 0");
+    CHECK(big[198] > 32000 && big[198] < 32767, "斜坡: 最后一帧接近但不等于满幅");
+    {
+        _Bool mono = 1;
+        for (int i = 0; i < 99; i++) mono = mono && big[2 * i] <= big[2 * i + 2];
+        CHECK(mono, "斜坡: 逐帧不减");
+    }
+
+    for (int i = 0; i < 8; i++) pcm[i] = 20000;
+    player_apply_gain(pcm, 4, 32767, 0);
+    CHECK(pcm[0] == 20000, "斜坡 1 → 0: 第 0 帧不衰减");
+    CHECK(pcm[6] > 0 && pcm[6] < 6000, "斜坡 1 → 0: 最后一帧还剩一点(下一帧才是 0)");
+}
+
 int main(void)
 {
     int n = 0;
@@ -200,6 +388,13 @@ int main(void)
     printf("  地址过期\n");         test_url_stale();      n++;
     printf("  续播定位点\n");       test_anchors();        n++;
     printf("  已播帧数与 Range\n"); test_played_and_range(); n++;
+    printf("  还剩多久 / 提前量 / 预取推进\n"); test_remaining(); n++;
+    test_lead_window();
+    test_prefetch_next();
+    printf("  结尾淡出 / 起播淡入 / 乘增益\n"); test_fade_out(); n++;
+    test_end_frame();
+    test_fade_in();
+    test_apply_gain();
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

@@ -35,6 +35,7 @@ struct audio_source {
     bool gating;             /* true=未攒够预填充, 混音器暂不消耗 */
     bool gating_full;        /* true=使用完整预填充门限(首次), 欠载恢复用低水位 */
     bool active;
+    uint32_t underruns;      /* 出声期间断粮的次数 */
     cube_ringbuf_handle_t rb;
     audio_source_handle_t next;
 };
@@ -151,6 +152,58 @@ size_t audio_mixer_source_buffered(audio_source_handle_t src)
     return (src == NULL) ? 0 : cube_ringbuf_available(src->rb);
 }
 
+uint32_t audio_mixer_source_underruns(audio_source_handle_t src)
+{
+    return (src == NULL) ? 0 : src->underruns;
+}
+
+/* ---- 排障录音: 每拍把总音量之后的样本拷一份(PSRAM, 实时路径上只是 1.9KB 的 memcpy) ---- */
+static struct {
+    int16_t *buf;            /* 立体声交错 */
+    size_t   cap;            /* 最多录多少帧 */
+    size_t   filled;         /* 已录多少帧 */
+    volatile bool on;
+} s_rec;
+
+esp_err_t audio_mixer_debug_record(int seconds)
+{
+    if (seconds <= 0 || seconds > 10) return ESP_ERR_INVALID_ARG;
+    if (s_rec.on) return ESP_ERR_INVALID_STATE;
+    audio_mixer_debug_free();
+    size_t cap = (size_t)seconds * (size_t)s_mixer.cfg.sample_rate;
+    s_rec.buf = heap_caps_malloc(cap * 2 * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_rec.buf == NULL) return ESP_ERR_NO_MEM;
+    s_rec.cap = cap;
+    s_rec.filled = 0;
+    s_rec.on = true;
+    return ESP_OK;
+}
+
+bool audio_mixer_debug_recording(void)
+{
+    return s_rec.on;
+}
+
+size_t audio_mixer_debug_recorded(void)
+{
+    return s_rec.filled;
+}
+
+const int16_t *audio_mixer_debug_data(void)
+{
+    return s_rec.buf;
+}
+
+void audio_mixer_debug_free(void)
+{
+    /* 正在录的时候不释放(混音任务还在写); 录完(或没开始)才回收 */
+    if (s_rec.on) return;
+    free(s_rec.buf);
+    s_rec.buf = NULL;
+    s_rec.cap = 0;
+    s_rec.filled = 0;
+}
+
 /* ================= 混音主循环 ================= */
 static uint32_t s_tick_count;   /* 混音节拍累计(应≈100/s, 用于验证输出时钟) */
 
@@ -183,6 +236,11 @@ static void mixer_tick(void)
         size_t got = cube_ringbuf_read(s->rb, s_tmp, frame_bytes);
         if (got < frame_bytes) {
             /* 欠载: 本 tick 该源静默, 以低水位重新预填充(自愈抖动缓冲) */
+            s->underruns++;
+            if (s->underruns <= 8) {
+                ESP_LOGW(TAG, "src[%s] underrun #%u (buffered %u B)", s->name, (unsigned)s->underruns,
+                         (unsigned)got);
+            }
             if (s->prefill_bytes > 0) {
                 s->gating = true;
                 s->gating_full = false;
@@ -224,6 +282,15 @@ static void mixer_tick(void)
         }
     }
 #endif
+
+    /* ---- 排障录音: 总音量之后、送 I2S 之前 ---- */
+    if (s_rec.on) {
+        size_t n = s_rec.cap - s_rec.filled;
+        if (n > (size_t)frames) n = (size_t)frames;
+        memcpy(s_rec.buf + s_rec.filled * 2, s_master, n * 2 * sizeof(int16_t));
+        s_rec.filled += n;
+        if (s_rec.filled >= s_rec.cap) s_rec.on = false;
+    }
 
     /* ---- 输出(阻塞=节拍) ---- */
     int written = drv_audio_output(s_master, frames);

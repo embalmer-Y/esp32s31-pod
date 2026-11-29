@@ -78,6 +78,79 @@ static inline uint64_t player_played_frames(uint64_t cum_frames, size_t buffered
 /* Range 请求头: "bytes=<from>-"。放不下返回 false, out 不动 */
 bool player_range_header(char *out, size_t cap, uint64_t from);
 
+/* ==================== 还剩多久 / 预取下一首 / 结尾淡出(DESIGN.md §5.4, 2026-11-29) ====================
+ * 当前歌还剩 lead 毫秒(用户定 5 秒)时, 开始取下一首的地址并下载; 听感上还剩 lead 毫秒时开始淡出。
+ * "还剩多久"是估出来的, 下面三样都不做 I/O。 */
+
+/* 估算还剩多久要的进度 */
+typedef struct {
+    uint64_t file_size;        /* 取地址响应里的文件大小; 0 = 服务器没给 */
+    uint64_t first_frame;      /* 第一个解出来的帧在文件的第几个字节(标签之后); PLAYER_NO_POS = 还没有 */
+    uint64_t dec_bytes;        /* 解码器现在在文件的第几个字节 */
+    uint64_t out_frames;       /* 一共解出多少帧(采样率 rate_hz) */
+    uint32_t duration_ms;      /* 歌曲详情里的时长; 0 = 不知道 */
+} player_progress_t;
+
+#define PLAYER_NO_POS           UINT64_MAX
+#define PLAYER_EST_MIN_MS       2000    /* 至少解出这么久才按字节折算(样本太少, 帧级误差大) */
+
+/* 解码位置离这首歌的结尾还有多少毫秒; < 0 = 算不出来(大小和时长都没有, 或者刚开始)。
+ * 有文件大小: 剩下的字节 ÷(已解出的音频字节 ÷ 已解出的时间) —— 开头的标签不算音频字节。
+ * 没有大小、有歌曲时长: 时长 − 已解出的时间 */
+int64_t player_remaining_ms(const player_progress_t *p, uint32_t rate_hz);
+
+/* 还剩 remain_ms, 是不是到了该动手的时候(0 ≤ remain_ms ≤ lead_ms) */
+bool player_in_lead_window(int64_t remain_ms, uint32_t lead_ms);
+
+/* 预取时发现 *target 这一首播不了: 往后找下一个该预取的序号(列表循环)。
+ * 返回 false = 不用再找了 —— 连着跳过到上限 / 没有歌 / 绕一圈回到正在播的这首(歌单里只有它) */
+bool player_prefetch_next(int32_t *target, int32_t cur, uint32_t count, unsigned consecutive_skips);
+
+/* ---- 结尾淡出 ----
+ * 增益随"这一帧播出的时候歌还剩多久"走: 还剩 lead_ms 时是 1, 放完时是 0, 中间线性。只降不升 —— 剩余时间
+ * 估得不准时增益停在原地等, 不会歌没放完就没声; floor_q15 是下限(数据没收完、结尾还没确定时留一点点,
+ * 确定是最后一帧了再由调用方收尾)。增益是 Q15(32767 = 不衰减)。什么时候开始: 解码位置的剩余时间进了
+ * player_in_lead_window(那时写下去的帧播出时正好还剩 lead_ms) */
+typedef struct {
+    bool    on;
+    int32_t gain_q15;          /* 到现在这一帧末尾为止的增益 */
+} player_fade_out_t;
+
+void player_fade_out_begin(player_fade_out_t *f);
+
+/* 淡出的增益按"这一帧在歌里的序号"算, 不按写入的时刻 —— 一圈循环里可能一口气解几十帧(网络慢、混音器
+ * 腾出了空间), 它们各自的播出时刻不同, 增益必须各算各的:
+ *   结尾帧号 = 现在解到第 dec_frame 帧 + 估计还剩 remain_ms 毫秒 × 每毫秒的帧数(remain_ms <= 0 = 没有估计, 回 0);
+ *   第 frame 帧播出时还剩多久 = (结尾帧号 − frame) 换算成毫秒(过了结尾 = 0)。 */
+static inline uint64_t player_song_end_frame(uint64_t dec_frame, int64_t remain_ms, uint32_t rate_hz)
+{
+    if (remain_ms <= 0 || rate_hz < 1000) return 0;
+    return dec_frame + (uint64_t)remain_ms * (rate_hz / 1000u);
+}
+static inline int64_t player_frame_remain_ms(uint64_t song_end_frame, uint64_t frame, uint32_t rate_hz)
+{
+    if (song_end_frame == 0 || rate_hz == 0 || frame >= song_end_frame) return 0;
+    return (int64_t)((song_end_frame - frame) * 1000u / rate_hz);
+}
+/* 推进到"播出时还剩 remain_ms"的那一帧, 返回这一帧之后该到的增益(没开始时一直是 32767) */
+int32_t player_fade_out_step(player_fade_out_t *f, int64_t remain_ms, uint32_t lead_ms, int32_t floor_q15);
+
+/* ---- 起播淡入 ----
+ * 从第 start_frame 帧起, len_frames 帧之内从 0 升到 1(采样率同输出的 48k, 按输出帧号算) */
+typedef struct {
+    bool     on;
+    uint64_t start_frame;
+    uint64_t len_frames;
+} player_fade_in_t;
+
+void player_fade_in_begin(player_fade_in_t *f, uint64_t now_frame, uint64_t len_frames);
+/* 第 frame 帧的增益(Q15); 没开 = 32767 */
+int32_t player_fade_in_gain(const player_fade_in_t *f, uint64_t frame);
+
+/* 把一段 PCM(立体声交错, frames 帧)的增益从 g_from 线性变到 g_to(Q15): 第 0 帧是 g_from, 这一帧之后
+ * (下一帧的开头)才是 g_to, 所以前后两帧首尾相接、没有台阶。两头都不衰减就一个样本不动 */
+void player_apply_gain(int16_t *pcm, size_t frames, int32_t g_from_q15, int32_t g_to_q15);
+
 #ifdef __cplusplus
 }
 #endif

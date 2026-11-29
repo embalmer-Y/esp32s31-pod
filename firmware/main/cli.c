@@ -766,8 +766,49 @@ static void cmd_play(char *arg)
         char hwbuf[24];
         printf("  play: %s | 当前第 %d 首, %lu / %lu 毫秒 | 任务栈高水位 %s\n",
                (unsigned)s < 4 ? st[s] : "?", (int)app_player_index(), (unsigned long)app_player_position_ms(),
-               (unsigned long)app_ncm_lib_count(), hw_text(hw, hwbuf, sizeof(hwbuf)));
+               (unsigned long)app_player_duration_ms(), hw_text(hw, hwbuf, sizeof(hwbuf)));
+        {
+            app_player_diag_t d;
+            app_player_diag(&d);
+            printf("  play 诊断: 混音器断粮 %lu 次 | 本首认不出的帧 %lu 处", (unsigned long)d.underruns,
+                   (unsigned long)d.bad_frames);
+            for (int i = 0; i < d.bad_pos_n && i < 8; i++) printf(" @%llu", (unsigned long long)d.bad_pos[i]);
+            printf("\n");
+            printf("  play 诊断: 码流 %ld Hz%s | 本首已收 %lu 字节, 解到第 %llu 字节 | 混音器里 %lu ms\n",
+                   (long)d.rate_hz, d.resampled ? "(线性插值重采样到 48k)" : "", (unsigned long)d.rx_bytes,
+                   (unsigned long long)d.dec_bytes,
+                   (unsigned long)d.mixer_ms);
+            printf("  play 诊断: 网络环里 %lu 字节(当前首 %lu) | 读取 %lu 次(一次 %lu ~ %lu 字节)\n",
+                   (unsigned long)d.ring_bytes, (unsigned long)d.ring_cur_bytes, (unsigned long)d.reads,
+                   (unsigned long)d.read_min, (unsigned long)d.read_max);
+            {
+                static const char *const pf[] = { "没有", "取地址", "地址到手", "下载中", "收完" };
+                printf("  play 诊断: 这一首 %lu 字节%s, 估计还剩 %ld ms | 淡出增益 %d/32767 | 下一首: %s",
+                       (unsigned long)d.file_size, d.file_size != 0 ? "" : "(服务器没给大小)",
+                       (long)d.rem_ms, (int)d.fade_q15,
+                       d.pf_state < 5 ? pf[d.pf_state] : "?");
+                if (d.pf_state != 0 && d.pf_index >= 0) {
+                    printf("(第 %ld 首, 已收 %lu 字节)", (long)d.pf_index, (unsigned long)d.pf_rx);
+                }
+                printf("\n");
+            }
+            if (d.bad_frames != 0) {
+                app_player_bad_evt_t ev[APP_PLAYER_BAD_EVT_MAX];
+                int n = app_player_bad_events(ev, APP_PLAYER_BAD_EVT_MAX);
+                printf("  play 诊断: 失败现场(共 %d 条):\n", n);
+                for (int i = 0; i < n; i++) {
+                    printf("    #%d 文件位置 %lu: rc %ld, 消耗 %lu, 帧长 %ld, 比特池 %ld→%ld, 交给解码器 %lu 字节, 环里 %lu, 帧头 %02x%02x%02x%02x 其后 %02x%02x%02x%02x\n",
+                           i, (unsigned long)ev[i].file_pos, (long)ev[i].rc, (unsigned long)ev[i].consumed,
+                           (long)ev[i].frame_bytes, (long)ev[i].reserv_before, (long)ev[i].reserv_after,
+                           (unsigned long)ev[i].pending_len, (unsigned long)ev[i].ring_used,
+                           ev[i].hdr[0], ev[i].hdr[1], ev[i].hdr[2], ev[i].hdr[3],
+                           ev[i].next[0], ev[i].next[1], ev[i].next[2], ev[i].next[3]);
+                }
+            }
+        }
         printf("  用法: play <序号> 从这一首开始播 | play pause / next / prev / stop | play drop 模拟断线\n");
+        printf("        play predict on|off   off = 假装算不出还剩多久(不预取、不做长淡出, 走原来的切歌路)\n");
+        printf("        play rec on|off       on = 每次淡出开始时自动录 10 秒混音器的输出(之后用 rec get 取)\n");
     } else if (strcmp(arg, "pause") == 0) {
         app_player_toggle();
         printf("  play pause: 已请求(播放中 → 暂停; 暂停中 → 续播)\n");
@@ -781,8 +822,18 @@ static void cmd_play(char *arg)
         app_player_stop();
         printf("  play stop: 已请求\n");
     } else if (strcmp(arg, "drop") == 0) {
-        app_player_debug(APP_PLAYER_DEBUG_DROP);
+        app_player_debug(APP_PLAYER_DEBUG_DROP, 0);
         printf("  play drop: 下一圈循环假装断线(验证续播, 看日志)\n");
+    } else if (strcmp(arg, "predict on") == 0 || strcmp(arg, "predict off") == 0) {
+        int on = (arg[8] == 'o' && arg[9] == 'n');
+        app_player_debug(APP_PLAYER_DEBUG_NO_PREDICT, on ? 0 : 1);
+        printf("  play predict %s: %s\n", on ? "on" : "off",
+               on ? "又按'还剩多久'预取下一首、淡出了" : "假装算不出还剩多久: 不预取、不做长淡出");
+    } else if (strcmp(arg, "rec on") == 0 || strcmp(arg, "rec off") == 0) {
+        int on = (arg[4] == 'o' && arg[5] == 'n');
+        app_player_debug(APP_PLAYER_DEBUG_FADE_REC, on ? 1 : 0);
+        printf("  play rec %s: %s\n", on ? "on" : "off",
+               on ? "每次淡出开始时自动录 10 秒(录完用 rec get 取回)" : "关了");
     } else {
         char *end = NULL;
         long idx = strtol(arg, &end, 10);
@@ -830,9 +881,20 @@ static void shot_flush(void)
 }
 
 /* 一段字节 → base64, 攒进缓冲(缓冲快满就先发出去)。take 每次取 3 的倍数个字节, 行内自足 */
+/* 发送缓冲懒分配(PSRAM)。shot 和 rec 共用: 2026-11-28 rec 第一次用时漏了这一步, 往空地址写
+ * 数据把固件弄崩过(Store access fault) */
+static bool shot_buf_ready(void)
+{
+    return s_shot_buf != NULL || cube_psram_static((void **)&s_shot_buf, SHOT_BUF) != NULL;
+}
+
 static void shot_b64_print(const uint8_t *p, size_t n)
 {
     char line[81];
+    if (!shot_buf_ready()) {
+        *s_shot_sum += 0xFF;                  /* 发不出去: 校验和对不上, 电脑端会报错 */
+        return;
+    }
     for (size_t i = 0; i < n; i++) *s_shot_sum += p[i];
     while (n > 0) {
         size_t take = (n < 57) ? n : 57;          /* 57 字节 → 76 个字符 */
@@ -925,6 +987,118 @@ static void cmd_drag(char *arg)
            esp_err_to_name(ui_port_touch_inject(x0, y0, x1, y1, ms)));
 }
 
+/* ==================== 录混音器的输出(排障: "杂音"在哪一段) ====================
+ * 把混音器送进 I2S 之前的数字样本录 N 秒(1 ~ 10), 存成 WAV(48k 立体声 16 位), 按 base64 分行送出
+ * (传输方式同 shot)。电脑上: tools/s31pod_console.py rec <文件.wav>。数字流干净而耳机里仍有杂音,
+ * 毛病就在 I2S / DAC / 供电这一段。 */
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* 把录好的送出去(WAV 头 + 样本), 然后释放 */
+static void rec_send(void)
+{
+    const int16_t *pcm = audio_mixer_debug_data();
+    size_t frames = audio_mixer_debug_recorded();
+    if (pcm == NULL || frames == 0) {
+        printf("  rec: 没录到\n");
+        audio_mixer_debug_free();
+        return;
+    }
+    uint8_t hdr[44] = { 0 };
+    uint32_t data = (uint32_t)(frames * 4);
+    uint32_t rate = (uint32_t)CONFIG_ESP_POD_MIXER_RATE;
+    memcpy(hdr + 0, "RIFF", 4);
+    put_le32(hdr + 4, 36 + data);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    put_le32(hdr + 16, 16);
+    hdr[20] = 1;                                  /* PCM */
+    hdr[22] = 2;                                  /* 声道数 */
+    put_le32(hdr + 24, rate);
+    put_le32(hdr + 28, rate * 4);
+    hdr[32] = 4;                                  /* 块对齐 */
+    hdr[34] = 16;                                 /* 位深 */
+    memcpy(hdr + 36, "data", 4);
+    put_le32(hdr + 40, data);
+
+    esp_log_level_t old_level = esp_log_level_get("*");
+    esp_log_level_set("*", ESP_LOG_NONE);
+    fflush(stdout);
+    uint32_t sum = 0;
+    s_shot_sum = &sum;
+    s_shot_used = 0;
+    int64_t t0 = esp_timer_get_time();
+    printf("REC-BEGIN %u\n", (unsigned)(44 + data));
+    fflush(stdout);
+    shot_b64_print(hdr, sizeof(hdr));
+    shot_b64_print((const uint8_t *)pcm, data);
+    shot_flush();
+    esp_log_level_set("*", old_level);
+    printf("REC-END %u\n", (unsigned)(sum & 0xFFFF));
+    printf("  rec: %u 帧 = %u 毫秒, 传送 %d 毫秒\n", (unsigned)frames,
+           (unsigned)(frames * 1000u / rate), (int)((esp_timer_get_time() - t0) / 1000));
+    audio_mixer_debug_free();
+}
+
+/* rec [秒]: 开始录 N 秒, 立刻返回(录音期间还能发别的命令)。rec get: 把已经录好的送出
+ * (`play rec on` 之后淡出时自动录的那一段也是这么取); 还在录就等它录完 */
+static void cmd_rec(char *arg)
+{
+    if (arg != NULL && strcmp(arg, "get") == 0) {
+        if (!audio_mixer_debug_recording() && audio_mixer_debug_data() == NULL) {
+            printf("  rec get: 没有录好的(先 play rec on, 等一次淡出)\n");
+            return;
+        }
+        int64_t t0 = esp_timer_get_time();
+        while (audio_mixer_debug_recording() && esp_timer_get_time() - t0 < 12000000) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (audio_mixer_debug_recording()) {
+            printf("  rec get: 还在录, 稍后再取\n");
+            return;
+        }
+        rec_send();
+        return;
+    }
+    int secs = (arg != NULL) ? atoi(arg) : 5;
+    if (secs < 1 || secs > 10) {
+        printf("  用法: rec [秒=5]   录混音器的输出(1 ~ 10 秒), 存成 WAV 送出 | rec get 取回自动录的那一段\n");
+        return;
+    }
+    esp_err_t err = audio_mixer_debug_record(secs);
+    if (err != ESP_OK) {
+        printf("  rec: %s\n", esp_err_to_name(err));
+        return;
+    }
+    printf("  rec: 录 %d 秒…(控制台不等着; 录完用 rec get 取回)\n", secs);
+}
+
+/* ==================== 抓压缩数据(排障: 在电脑上复现解码问题) ==================== */
+static void cmd_pgrab(void)
+{
+    const uint8_t *data = app_player_grab_data();
+    size_t len = app_player_grab_len();
+    if (data == NULL || len == 0) {
+        printf("  pgrab: 还没有数据(先播一首)\n");
+        return;
+    }
+    esp_log_level_t old_level = esp_log_level_get("*");
+    esp_log_level_set("*", ESP_LOG_NONE);
+    fflush(stdout);
+    uint32_t sum = 0;
+    s_shot_sum = &sum;
+    s_shot_used = 0;
+    printf("GRAB-BEGIN %u\n", (unsigned)len);
+    fflush(stdout);
+    shot_b64_print(data, len);
+    shot_flush();
+    esp_log_level_set("*", old_level);
+    printf("GRAB-END %u\n", (unsigned)(sum & 0xFFFF));
+    printf("  pgrab: %u 字节\n", (unsigned)len);
+}
+
 /* ==================== 控件树(排障) ====================
  * 当前屏幕上每个控件的类名、绝对坐标、大小、是否隐藏; 标签带前 24 个字节。配合 shot 用:
  * 画面上少了个东西时, 先看它是在、是被藏了、还是被挪到别处 */
@@ -1000,8 +1174,11 @@ static void handle_line(char *line)
                "                                     | probe 6 喜欢列表与歌单详情两种拿法的顺序对比\n"
                "  ncm url <序号>  取这一首的播放地址(只打印结论, 不打印地址) | ncm speed <序号>  读前 256KB 测播放流速度\n"
                "  play            播放器状态 | play <序号> 从这一首开始播 | play pause(暂停 / 续播) / next / prev / stop | drop 模拟断线\n"
+               "                  | play predict on|off(off = 不预取、不做长淡出) | play rec on|off(淡出时自动录 10 秒)\n"
                "  shot           截屏: 当前画面按 base64 送出(电脑上 tools/s31pod_console.py shot <文件.bmp>)\n"
 "  utree          当前页面的控件树(类名 / 坐标 / 大小 / 是否隐藏): 画面上少了东西时先看它\n"
+               "  rec [秒]       开始录混音器的输出(1~10 秒, 立刻返回) | rec get 录好后取回 WAV(电脑上 tools/s31pod_console.py rec <文件.wav>)\n"
+               "  pgrab          把这一首先收到的 96KB 压缩数据送出(电脑上复现解码问题用: grab 子命令)\n"
                "  tap <x> <y>    注入一次点按 | drag <x0> <y0> <x1> <y1> [毫秒] 注入一次拖动(没有手指也能调界面)\n"
                "  reboot         软复位\n");
     } else if (strcmp(line, "mem") == 0) {
@@ -1065,6 +1242,10 @@ static void handle_line(char *line)
         cmd_shot();
     } else if (strcmp(line, "utree") == 0) {
         cmd_utree();
+    } else if (strcmp(line, "rec") == 0) {
+        cmd_rec(arg);
+    } else if (strcmp(line, "pgrab") == 0) {
+        cmd_pgrab();
     } else if (strcmp(line, "tap") == 0) {
         cmd_tap(arg);
     } else if (strcmp(line, "drag") == 0) {

@@ -59,6 +59,20 @@ void audio_mixer_set_source_active(audio_source_handle_t src, bool active);
  * 还有存量(提前判完会让尾音被切) */
 size_t audio_mixer_source_buffered(audio_source_handle_t src);
 
+/* 音源在出声期间断粮的次数: 缓冲里不够一拍, 这一声卡是空的(混音器输出静音, 重新攒到预填充
+ * 水位才恢复)。断粮一次 = 一次可闻的卡顿; 2026-11-28 用户听出"杂音"后加的计数 */
+uint32_t audio_mixer_source_underruns(audio_source_handle_t src);
+
+/* ============ 排障: 把混音器的输出录下来(2026-11-28) ============
+ * 录的是加了总音量之后、送进 I2S 之前的数字样本(立体声 int16 交错)。传回电脑上既能分析
+ * (断粮 / 毛刺 / 底噪), 也能存成 WAV 直接听 —— 分清"杂音"是数字流里就有的, 还是 I2S / DAC /
+ * 供电这一段加上去的。seconds 最多 10; 缓冲在 PSRAM, 用完调 free */
+esp_err_t audio_mixer_debug_record(int seconds);
+bool audio_mixer_debug_recording(void);
+size_t audio_mixer_debug_recorded(void);        /* 已录的帧数(立体声) */
+const int16_t *audio_mixer_debug_data(void);    /* 立体声交错; 录完到 free 之间有效 */
+void audio_mixer_debug_free(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -5,7 +5,7 @@
  * 级联崩溃。本模块把"预算"变成板上可对账的数字: 每次调用打印 internal/dma/psram
  * 三域水位, 并对照下限表逐条判定。
  *
- * 下限表是【初值】—— M0 首板实测后校准并回填 docs/内存预算表:
+ * 下限表 2026-11-29 按实测校准过一次(见 s_floors 上面的说明); 以后大项变动再校准并回填 docs/内存预算表:
  *   参照: esp-cube 精简镜像首板(2026-11-28)实测 internal free 153,391 / dma largest 96,256 /
  *   PSRAM 15.43MB 空闲(那份还带着蓝牙); 全功能镜像 63,167 / 31,744 时判定"内部已无余量"。
  *   esp-pod 去掉蓝牙与语音/AI, 余量应更大; 之后的 HTTPS(到网易云)、JSON 解析、播放器
@@ -27,10 +27,13 @@ typedef struct {
     char why[128];         /* 为什么是这个数(UTF-8 中文, 留足) */
 } mem_floor_t;
 
+/* 2026-11-29 按板上实测校准(docs/内存预算表.md §8): 取"实测最低点再留两到三成"。
+ * 实测最低: dma_largest 184,320(载入歌单 / 播放中); internal_free 242,895(开机审计时 SD 挂载任务还在);
+ * psram_free 播放中约 6.26MB, 再开 10 秒排障录音约 4.3MB, M4 的封面缓存还要 1MB */
 static const mem_floor_t s_floors[] = {
-    { "dma_largest",   24576, "内部 DMA 最大连续块: WiFi 动态缓冲峰值 + 任务创建余量(初值)" },
-    { "internal_free", 65536, "内部空闲: 留给 HTTPS/JSON/任务创建等瞬态(初值)" },
-    { "psram_free",   6U<<20, "16MB 中留 6MB 哨兵: LVGL 双帧 0.85MB + 播放/封面/歌单缓存" },
+    { "dma_largest",   128U<<10, "内部 DMA 最大连续块: 实测最低 184,320, 留三成余量" },
+    { "internal_free", 192U<<10, "内部空闲: 实测最低 242,895, 留两成余量" },
+    { "psram_free",     3U<<20, "16MB 中留 3MB 哨兵: 播放器 8.7MB + LVGL 双帧 0.85MB + 封面 1MB(M4) + 排障录音 1.9MB" },
 };
 
 void mem_budget_audit(const char *when)

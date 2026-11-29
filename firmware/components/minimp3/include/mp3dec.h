@@ -42,6 +42,11 @@ int MP3Decode(HMP3Decoder dec, uint8_t **pp, int *plen, int16_t *pcm,
               int use_size);
 void MP3GetLastFrameInfo(HMP3Decoder dec, MP3FrameInfo *info);
 
+/* 排障(2026-11-28): 上一次解码调用消耗了多少字节(含跳过的垃圾; 0 = 数据不够); 解码器比特池里现有
+ * 多少字节(状态被清零后是 0) */
+int MP3DebugLastFrameBytes(HMP3Decoder dec);
+int MP3DebugReserv(HMP3Decoder dec);
+
 #ifdef __cplusplus
 }
 #endif

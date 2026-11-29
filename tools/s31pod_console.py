@@ -6,6 +6,8 @@
   python3 tools/s31pod_console.py capture [--reset] [--secs 30] [--log 文件]
   python3 tools/s31pod_console.py cmd [--wait 2] [--max 10] <命令> [<命令> ...]
   python3 tools/s31pod_console.py shot [--pre <命令>]... [--max 60] <输出.bmp>
+  python3 tools/s31pod_console.py rec [--secs 5] [--pre <命令>] [--delay 秒] <输出.wav>
+  python3 tools/s31pod_console.py grab <输出.mp3>   (这一首先收到的 96KB 压缩数据, 复现解码问题用)
 
 identify : 只列出匹配到的端口与访问权限(不打开, 不需要串口权限)。
 capture  : 抓取串口输出, 原样回显到标准输出并写到 --log(默认 /tmp/s31pod_console.log)。
@@ -13,6 +15,11 @@ capture  : 抓取串口输出, 原样回显到标准输出并写到 --log(默认
            几百毫秒日志会丢, 这是 USB-Serial/JTAG 的固有特性。
 cmd      : 发送 CLI 命令并打印回显。每条命令等到连续 --wait 秒没有新输出, 或达到 --max 秒。
            CLI 每 ≤100ms 轮询一次 USB 输入, 命令里有中文也可以(UTF-8 直通)。
+rec      : 录音(2026-11-28 加): 让板子把混音器送进 I2S 之前的数字样本录 N 秒, 收成 WAV(48k 立体声
+           16 位)。用来分清"杂音"是数字流里就有的, 还是 I2S / DAC / 供电那一段加上去的: 这个文件在
+           电脑上听着干净、耳机里有杂音 → 毛病在数字流之后。设备端传的期间会关日志; 结尾有校验和。
+           2026-11-29 起设备端的 `rec N` 立刻返回, 这里等它录完再发 `rec get` 取; --get 只取不录
+           (取 `play rec on` 之后淡出时自动录的那一段)。
 shot     : 截屏(2026-11-28 加, M3): 让板子把 LVGL 当前画面(RGB565 原始像素)按 base64 分行送出来,
            收成 BMP(自上而下、24 位)。设备端传的期间会关日志; 结尾有校验和, 对不上自动重试。
            看图: python3 tools/bmp2png.py <文件.bmp>(用系统 python3, 要 Pillow)。
@@ -28,7 +35,7 @@ DTR/RTS 约定(USB-Serial/JTAG 外设: EN = !(RTS 且 !DTR), 启动模式脚 = !
   - 硬复位 = DTR 无效(EN 拉低) ≥0.2s → RTS 无效(EN 释放)。
 
 运行环境: 需要 pyserial, 用 IDF 的 python(先 `. ~/esp/esp-idf/export.sh`)。
-烧录不经本工具, 走 idf.py/esptool 且每次都要用户当次明确许可。
+烧录不经本工具, 走 tools/s31pod_flash.sh(许可的口径见那个脚本的头部)。
 """
 import argparse
 import base64
@@ -205,6 +212,7 @@ def cmd_cmd(args):
 
 
 B64_CHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+B64_STR = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="   # 逐字符判断用
 
 
 def bmp_header(w, h):
@@ -281,7 +289,7 @@ def shot_once(ser, max_secs, pre=(), delay=0.0):
             if s.startswith("SHOT-END"):
                 sum_want = int(s.split()[1])
                 break
-            if dims is None or not s or any(c not in B64_CHARS for c in s.encode("ascii")):
+            if dims is None or not s or any(c not in B64_STR for c in s):
                 skipped += 1
                 continue
             try:
@@ -300,6 +308,111 @@ def shot_once(ser, max_secs, pre=(), delay=0.0):
                 f"(跳过 {skipped} 行, {elapsed:.1f} 秒)"), None, None
     print(f"shot: 传输 {want_bytes} 字节用 {elapsed:.1f} 秒({want_bytes / elapsed / 1024:.0f} KB/s), 跳过 {skipped} 行")
     return 0, data, dims
+
+
+def cmd_rec(args):
+    """录音: 发 `rec N`(立刻返回), 录完发 `rec get`, 收到 REC-END 为止, 写成 WAV。校验和对不上自动重试。"""
+    ser = open_board(args.serial)
+    ser.timeout = 0.5
+    try:
+        ser.read(4096)                              # 丢掉积压输出
+        for attempt in range(1, args.tries + 1):
+            rc, data = rec_once(ser, args.secs, args.max, args.pre, args.delay, args.get)
+            if rc == 0:
+                break
+            print(f"rec: 第 {attempt} 次没成功({rc}), 重试" if attempt < args.tries else f"rec: {rc}")
+        if rc != 0:
+            return 1
+        with open(args.out, "wb") as f:
+            f.write(data)
+        print(f"rec: {len(data)} 字节({len(data) // 4} 帧 = {len(data) * 1000 // 192000} 毫秒)→ {args.out}")
+        return 0
+    finally:
+        close_quietly(ser)
+
+
+def rec_once(ser, secs, max_secs, pre=(), delay=0.0, get_only=False):
+    """录一次并收数据: `rec N` 立刻返回, 等它录完再 `rec get` 收。get_only = 不录, 只取已经录好的。
+    返回 (0, WAV 字节) 或 (错误说明, None)"""
+    for c in pre:
+        ser.write((c + "\n").encode("utf-8"))
+    if pre and delay > 0:
+        ser.read(65536)
+        time.sleep(delay)
+    if get_only:
+        return bulk_once(ser, "rec get", "REC", max_secs)
+    ser.write(f"rec {secs}\n".encode("ascii"))
+    time.sleep(secs + 0.8)                         # 固件从现在开始录 secs 秒(多等一点)
+    return bulk_once(ser, "rec get", "REC", max_secs)
+
+
+def cmd_grab(args):
+    """抓压缩数据: 发 `pgrab`, 收到 GRAB-END 为止, 原样存成文件。"""
+    ser = open_board(args.serial)
+    ser.timeout = 0.5
+    try:
+        ser.read(4096)
+        for attempt in range(1, args.tries + 1):
+            rc, data = bulk_once(ser, "pgrab", "GRAB", 90.0, args.pre, args.delay)
+            if rc == 0:
+                break
+            print(f"grab: 第 {attempt} 次没成功({rc}), 重试" if attempt < args.tries else f"grab: {rc}")
+        if rc != 0:
+            return 1
+        with open(args.out, "wb") as f:
+            f.write(data)
+        print(f"grab: {len(data)} 字节 → {args.out}")
+        return 0
+    finally:
+        close_quietly(ser)
+
+
+def bulk_once(ser, command, tag, max_secs, pre=(), delay=0.0):
+    """发一条命令, 收 tag-BEGIN / base64 / tag-END 的数据流。返回 (0, 字节) 或 (错误说明, None)"""
+    for c in pre:
+        ser.write((c + "\n").encode("utf-8"))
+    if pre and delay > 0:
+        ser.read(65536)
+        time.sleep(delay)
+    ser.write((command + "\n").encode("ascii"))
+    t0 = time.time()
+    want_bytes = None
+    chunks = []
+    skipped = 0
+    sum_want = None
+    buf = b""
+    begin, end = tag + "-BEGIN", tag + "-END"
+    while time.time() - t0 < max_secs and sum_want is None:
+        data = ser.read(16384)
+        if not data:
+            continue
+        buf += data
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            s = line.decode("ascii", errors="replace").strip()
+            if s.startswith(begin):
+                want_bytes = int(s.split()[1])
+                continue
+            if s.startswith(end):
+                sum_want = int(s.split()[1])
+                break
+            if want_bytes is None or not s or any(c not in B64_STR for c in s):
+                skipped += 1
+                continue
+            try:
+                chunks.append(base64.b64decode(s, validate=True))
+            except ValueError:
+                skipped += 1
+    if sum_want is None:
+        return f"{max_secs:g} 秒内没收到结尾(收到 {sum(len(c) for c in chunks)} 字节)", None
+    data = b"".join(chunks)
+    got_sum = sum(data) & 0xFFFF
+    elapsed = time.time() - t0
+    if len(data) != want_bytes or got_sum != sum_want:
+        return (f"数据不完整 —— {len(data)} / {want_bytes} 字节, 校验和 {got_sum} / {sum_want}"
+                f"(跳过 {skipped} 行, {elapsed:.1f} 秒)"), None
+    print(f"rec: 传输 {want_bytes} 字节, 共 {elapsed:.1f} 秒, 跳过 {skipped} 行")
+    return 0, data
 
 
 def main():
@@ -321,6 +434,23 @@ def main():
     p.add_argument("--max", type=float, default=10.0, help="每条命令读取上限秒数")
     p.add_argument("commands", nargs="+")
     p.set_defaults(func=cmd_cmd)
+
+    p = sub.add_parser("rec", help="录音: 把混音器的输出(送进 I2S 之前)录成 WAV 文件")
+    p.add_argument("--secs", type=int, default=5, help="录几秒(1~10)")
+    p.add_argument("--max", type=float, default=90.0, help="最长等多少秒")
+    p.add_argument("--tries", type=int, default=3, help="校验不过时最多重试几次")
+    p.add_argument("--pre", action="append", default=[], help="录音前先发的 CLI 命令(可多次)")
+    p.add_argument("--delay", type=float, default=0.0, help="前置命令之后等多少秒再开始录")
+    p.add_argument("--get", action="store_true", help="不录, 只取回已经录好的(播放器 play rec on 自动录的那一段)")
+    p.add_argument("out", help="输出 .wav 文件")
+    p.set_defaults(func=cmd_rec)
+
+    p = sub.add_parser("grab", help="抓压缩数据: 这一首先收到的 96KB(MP3 流), 原样存成文件")
+    p.add_argument("--tries", type=int, default=3)
+    p.add_argument("--pre", action="append", default=[])
+    p.add_argument("--delay", type=float, default=0.0)
+    p.add_argument("out", help="输出文件(.mp3)")
+    p.set_defaults(func=cmd_grab)
 
     p = sub.add_parser("shot", help="截屏: 把板子当前的 LVGL 画面收成 BMP 文件")
     p.add_argument("--max", type=float, default=60.0, help="最长等多少秒")

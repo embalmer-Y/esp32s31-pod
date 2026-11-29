@@ -80,6 +80,15 @@ int MP3Decode(HMP3Decoder dec, uint8_t **pp, int *plen, int16_t *pcm,
     return ERR_MP3_INDATA_UNDERFLOW;
 }
 
+int MP3DebugLastFrameBytes(HMP3Decoder dec)
+{
+    return dec != NULL ? ((struct HMP3Decoder_s *)dec)->fi.frame_bytes : 0;
+}
+int MP3DebugReserv(HMP3Decoder dec)
+{
+    return dec != NULL ? ((struct HMP3Decoder_s *)dec)->dec.reserv : 0;
+}
+
 void MP3GetLastFrameInfo(HMP3Decoder dec, MP3FrameInfo *info)
 {
     struct HMP3Decoder_s *d = (struct HMP3Decoder_s *)dec;
