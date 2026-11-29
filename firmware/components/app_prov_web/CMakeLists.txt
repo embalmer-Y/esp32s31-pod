@@ -3,6 +3,6 @@
 idf_component_register(
     SRCS "prov_web.c" "prov_logic.c" "prov_page.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES app_net cubecore esp_http_server esp_wifi esp_event esp_netif esp_hw_support
+    PRIV_REQUIRES pod_events app_net cubecore esp_http_server esp_wifi esp_event esp_netif esp_hw_support
                    esp_timer lwip espressif__cjson freertos
 )

@@ -41,6 +41,7 @@
 
 #include "cube_tasks.h"
 #include "cubecore.h"            /* CUBE_KEY_BOTTOM */
+#include "pod_events.h"
 #include "board_pins.h"          /* BOARD_DAC_IDLE_PD_MS */
 #include "sdkconfig.h"
 #include "drv_touch.h"           /* drv_touch_sample_t */
@@ -267,8 +268,7 @@ static void cmd_vol(char *arg)
         return;
     }
     int pct = atoi(arg);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
+    pct = cube_clamp(pct, 0, 100);
     ui_ctl_set_volume(pct);           /* 与按键同一条路: 生效 + 存盘 + 弹音量提示 */
     printf("  vol: %d%%\n", pct);
 }
@@ -1127,7 +1127,7 @@ static void utree_dump(lv_obj_t *o, int depth)
            (int)(a.x2 - a.x1 + 1), (int)(a.y2 - a.y1 + 1));
     if (lv_obj_check_type(o, &lv_label_class)) {
         char t[25];
-        snprintf(t, sizeof(t), "%s", lv_label_get_text(o));
+        cube_utf8_copy(t, sizeof(t), lv_label_get_text(o));   /* 24 字节以内, 不把汉字切成两半 */
         printf("  \"%s\"", t);
     }
     printf("\n");

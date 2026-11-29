@@ -4,6 +4,7 @@
 # 搬自 esp-cube tools/host_tests.sh, 只保留 esp-pod 搬进来的纯 C 模块:
 #   RTC 日历编解码 / 板级按键消抖判定 / 信任区+EPSCV2 容器 / 凭据存储
 #   外加 esp-pod 自己的纯逻辑: PCM 增益斜坡 / 配网判定 / 响应解析 / 登录判定 / 播放器判定
+#   外加基础库(2026-11-29 架构重构补): 小工具 / 重采样 / 环形缓冲 / 事件总线(后两个用单线程 FreeRTOS 桩)
 # 外加两个静态检查: 分层依赖、内存预算 map(需先构建)。
 #
 # 用法: tools/host_tests.sh
@@ -44,15 +45,15 @@ run test_credstore /tmp/esp-pod-test_credstore -I "$C/credstore/include" $STUBS 
     "$C/credstore/test/test_credstore.c" \
     "$C/credstore/src/credstore.c" "$C/credstore/src/store_crypt.c"
 
-echo "== 网页配网判定逻辑( app_prov_web/prov_logic.c ) =="
-run test_prov_logic /tmp/esp-pod-test_prov_logic -I "$C/app_prov_web" \
-    "$C/app_prov_web/test/test_prov_logic.c" "$C/app_prov_web/prov_logic.c"
+echo "== 网页配网判定逻辑( app_prov_web/prov_logic.c; 用 cubecore 的 UTF-8 校验 ) =="
+run test_prov_logic /tmp/esp-pod-test_prov_logic -I "$C/app_prov_web" -I "$C/cubecore/include" \
+    "$C/app_prov_web/test/test_prov_logic.c" "$C/app_prov_web/prov_logic.c" "$C/cubecore/cube_util.c"
 
 echo "== 网易云响应解析( app_ncm/ncm_resp.c; 用真的 cJSON ) =="
 CJSON=firmware/managed_components/espressif__cjson/cJSON
 if [ -f "$CJSON/cJSON.c" ]; then
-    run test_ncm_resp /tmp/esp-pod-test_ncm_resp -I "$C/app_ncm/include" -I "$CJSON" \
-        "$C/app_ncm/test/test_ncm_resp.c" "$C/app_ncm/ncm_resp.c" "$CJSON/cJSON.c"
+    run test_ncm_resp /tmp/esp-pod-test_ncm_resp -I "$C/app_ncm/include" -I "$CJSON" -I "$C/cubecore/include" \
+        "$C/app_ncm/test/test_ncm_resp.c" "$C/app_ncm/ncm_resp.c" "$C/cubecore/cube_util.c" "$CJSON/cJSON.c"
 else
     echo "  SKIP: 没有托管组件目录 $CJSON(先构建一次固件再跑)"; FAIL=1
 fi
@@ -64,6 +65,22 @@ run test_session_logic /tmp/esp-pod-test_session_logic -I "$C/app_session" -I "$
 echo "== 播放器小图标( app_ui/ui_icons.c, 纯像素 ) =="
 run test_icons /tmp/esp-pod-test_icons -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_icons.c" "$C/app_ui/ui/ui_icons.c"
+
+echo "== 小工具: 清零 / 夹取 / UTF-8( cubecore/cube_util.c ) =="
+run test_cube_util /tmp/esp-pod-test_cube_util -I "$C/cubecore/include" \
+    "$C/cubecore/test/test_cube_util.c" "$C/cubecore/cube_util.c"
+
+echo "== 重采样( cubecore/cube_resampler.c ) =="
+run test_cube_resampler /tmp/esp-pod-test_cube_resampler -I "$C/cubecore/include" \
+    "$C/cubecore/test/test_cube_resampler.c" "$C/cubecore/cube_resampler.c" -lm
+
+echo "== 环形缓冲( cubecore/cube_ringbuf.c; FreeRTOS 是单线程桩, 只验数据通路 ) =="
+run test_cube_ringbuf /tmp/esp-pod-test_cube_ringbuf -I "$C/cubecore/include" $STUBS \
+    "$C/cubecore/test/test_cube_ringbuf.c" "$C/cubecore/cube_ringbuf.c" tools/host_stubs/freertos_stubs.c
+
+echo "== 事件总线( cubecore/cube_event_bus.c; 同上 ) =="
+run test_cube_event_bus /tmp/esp-pod-test_cube_event_bus -I "$C/cubecore/include" $STUBS \
+    "$C/cubecore/test/test_cube_event_bus.c" "$C/cubecore/cube_event_bus.c" tools/host_stubs/freertos_stubs.c
 
 echo "== PCM 增益斜坡( cubecore/cube_pcm.c ) =="
 run test_cube_pcm /tmp/esp-pod-test_cube_pcm -I "$C/cubecore/include" \

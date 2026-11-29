@@ -4,6 +4,7 @@
  * 实现: 固定容量订阅表 + spinlock 临界区同步派发。
  * 事件均为低频控制类(连接状态/按键/电池/音量), 同步派发的延迟可忽略;
  * 若未来出现高频事件, 再升级为队列化异步派发。
+ * 事件号只是一个整数(词汇表在 pod_events 组件), 本文件不认识任何具体事件。
  */
 #include "cube_event_bus.h"
 
@@ -11,8 +12,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_check.h"
+#include "esp_log.h"
 
-#define CUBE_EVT_MAX_SUBSCRIBERS 8
+/* 订阅表容量。2026-11-29 从 8 扩到 12: 8 个槽当时已经占满(常驻 7 个订阅者 + 配网窗口期 1 个),
+ * 再加一个订阅者运行期就会失败。表大不了 —— 发布时要在发布者的栈上给订阅表拍快照,
+ * 每个槽 16 字节(Watch 上 12 个槽 = 192 字节), 而 WiFi 事件任务的栈只有 2304 字节 */
+#define CUBE_EVT_MAX_SUBSCRIBERS 12
 
 typedef struct {
     cube_evt_cb_t cb;
@@ -38,6 +43,9 @@ esp_err_t cube_event_subscribe(cube_evt_cb_t cb, void *user_ctx)
     }
     ret = ESP_ERR_NO_MEM;                     /* 订阅表满 */
 out_ok:
+    if (ret != ESP_OK) {
+        ESP_LOGE("evt", "subscribe %p failed: table full (%d slots)", (void *)cb, CUBE_EVT_MAX_SUBSCRIBERS);
+    }
     portEXIT_CRITICAL(&s_mux);
     return ret;
 }

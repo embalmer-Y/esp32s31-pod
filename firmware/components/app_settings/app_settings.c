@@ -1,9 +1,10 @@
 /*
- * settings.c —— 用户设置的保存(规则见 settings.h)
+ * app_settings.c —— 用户设置的保存(规则见 app_settings.h)
  *
- * 存在 NVS 命名空间 "esp-pod"(与 WiFi 凭据、设备 id 同一个命名空间, 不同的键), 每项 1 字节。
+ * 存在 NVS 命名空间 "esp-pod"(app_kv 的 APP_KV_NS: 与 WiFi 凭据、设备 id 同一个命名空间, 不同的键), 每项 1 字节。
+ * (2026-11-29 从 main/settings.c 搬到 L2: 它是系统服务, 不该住在装配层。)
  */
-#include "settings.h"
+#include "app_settings.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -12,12 +13,12 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs.h"
+#include "app_kv.h"
+#include "cube_util.h"
 #include "sdkconfig.h"
 
-static const char *TAG = "settings";
+static const char *TAG = "settings";     /* 日志标签沿用: 台账和验证脚本都认这一行 */
 
-#define NVS_NS          "esp-pod"
 #define KEY_VOLUME      "volume"
 #define KEY_BRIGHTNESS  "brightness"
 #define SAVE_RETRY_MS   30000         /* 写失败后的重试间隔 */
@@ -33,11 +34,6 @@ static esp_timer_handle_t s_save_timer;
 
 static void save_later(uint32_t delay_ms);
 
-static int clamp100(int v)
-{
-    return v < 0 ? 0 : v > 100 ? 100 : v;
-}
-
 /* 写 NVS(定时器任务上下文)。返回是否全部写成功 */
 static bool save_now(void)
 {
@@ -51,14 +47,9 @@ static bool save_now(void)
     taskEXIT_CRITICAL(&s_lock);
     if (!wv && !wb) return true;
 
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
-    if (err == ESP_OK) {
-        if (wv) err = nvs_set_u8(h, KEY_VOLUME, (uint8_t)vol);
-        if (err == ESP_OK && wb) err = nvs_set_u8(h, KEY_BRIGHTNESS, (uint8_t)bri);
-        if (err == ESP_OK) err = nvs_commit(h);
-        nvs_close(h);
-    }
+    esp_err_t err = ESP_OK;
+    if (wv) err = app_kv_set_u8(APP_KV_NS, KEY_VOLUME, (uint8_t)vol);
+    if (err == ESP_OK && wb) err = app_kv_set_u8(APP_KV_NS, KEY_BRIGHTNESS, (uint8_t)bri);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "save failed: %s (retry in %d ms)", esp_err_to_name(err), SAVE_RETRY_MS);
         save_later(SAVE_RETRY_MS);     /* 脏标志留着, 过一会儿再写 */
@@ -88,33 +79,25 @@ static void save_later(uint32_t delay_ms)
     if (err != ESP_OK) ESP_LOGW(TAG, "save timer: %s", esp_err_to_name(err));
 }
 
-esp_err_t settings_init(void)
+esp_err_t app_settings_init(void)
 {
     s_vol = CONFIG_ESP_POD_DEFAULT_VOLUME;
     s_bri = CONFIG_ESP_POD_LCD_BRIGHTNESS;
 
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(NVS_NS, NVS_READONLY, &h);
-    if (err == ESP_OK) {
-        uint8_t v = 0;
-        if (nvs_get_u8(h, KEY_VOLUME, &v) == ESP_OK) s_vol = clamp100(v);
-        if (nvs_get_u8(h, KEY_BRIGHTNESS, &v) == ESP_OK) s_bri = clamp100(v);
-        nvs_close(h);
-    } else {
-        ESP_LOGW(TAG, "read failed: %s (using defaults)", esp_err_to_name(err));
-    }
+    uint8_t v = 0;
+    if (app_kv_get_u8(APP_KV_NS, KEY_VOLUME, &v) == ESP_OK) s_vol = cube_clamp(v, 0, 100);
+    if (app_kv_get_u8(APP_KV_NS, KEY_BRIGHTNESS, &v) == ESP_OK) s_bri = cube_clamp(v, 0, 100);
+    ESP_LOGI(TAG, "volume=%d brightness=%d", s_vol, s_bri);
 
     const esp_timer_create_args_t ta = {
         .name = "settings_save", .callback = save_cb,
     };
-    err = esp_timer_create(&ta, &s_save_timer);
+    esp_err_t err = esp_timer_create(&ta, &s_save_timer);
     if (err != ESP_OK) ESP_LOGW(TAG, "save timer: %s (changes will not be saved)", esp_err_to_name(err));
-
-    ESP_LOGI(TAG, "volume=%d brightness=%d", s_vol, s_bri);
     return err;
 }
 
-int settings_volume(void)
+int app_settings_volume(void)
 {
     int v;
     taskENTER_CRITICAL(&s_lock);
@@ -123,7 +106,7 @@ int settings_volume(void)
     return v;
 }
 
-int settings_brightness(void)
+int app_settings_brightness(void)
 {
     int v;
     taskENTER_CRITICAL(&s_lock);
@@ -132,25 +115,25 @@ int settings_brightness(void)
     return v;
 }
 
-void settings_set_volume(int percent)
+void app_settings_set_volume(int percent)
 {
     taskENTER_CRITICAL(&s_lock);
-    s_vol = clamp100(percent);
+    s_vol = cube_clamp(percent, 0, 100);
     s_dirty_vol = true;
     taskEXIT_CRITICAL(&s_lock);
-    save_later(SETTINGS_SAVE_DELAY_MS);
+    save_later(APP_SETTINGS_SAVE_DELAY_MS);
 }
 
-void settings_set_brightness(int percent)
+void app_settings_set_brightness(int percent)
 {
     taskENTER_CRITICAL(&s_lock);
-    s_bri = clamp100(percent);
+    s_bri = cube_clamp(percent, 0, 100);
     s_dirty_bri = true;
     taskEXIT_CRITICAL(&s_lock);
-    save_later(SETTINGS_SAVE_DELAY_MS);
+    save_later(APP_SETTINGS_SAVE_DELAY_MS);
 }
 
-bool settings_dirty(void)
+bool app_settings_dirty(void)
 {
     bool d;
     taskENTER_CRITICAL(&s_lock);
@@ -159,8 +142,8 @@ bool settings_dirty(void)
     return d;
 }
 
-void settings_save_now(void)
+void app_settings_save_now(void)
 {
-    if (!settings_dirty()) return;
+    if (!app_settings_dirty()) return;
     save_later(0);
 }

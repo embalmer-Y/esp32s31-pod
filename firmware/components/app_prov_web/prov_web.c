@@ -35,6 +35,7 @@
 #include "freertos/task.h"
 #include "cube_tasks.h"
 #include "cubecore.h"
+#include "pod_events.h"
 #include "app_net.h"
 #include "prov_logic.h"
 #include "prov_page.h"
@@ -269,8 +270,7 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *te
 static void wipe_json_string(const cJSON *node)
 {
     if (cJSON_IsString(node) && node->valuestring != NULL) {
-        volatile char *v = node->valuestring;
-        while (*v) *v++ = 0;
+        cube_wipe(node->valuestring, strlen(node->valuestring));
     }
 }
 
@@ -363,8 +363,7 @@ static esp_err_t h_creds(httpd_req_t *req)
     while (got < req->content_len) {
         int r = httpd_req_recv(req, body + got, req->content_len - got);
         if (r <= 0) {
-            volatile char *v = (volatile char *)body;
-            for (size_t i = 0; i < PROV_BODY_MAX + 1; i++) v[i] = 0;
+            cube_wipe(body, PROV_BODY_MAX + 1);
             free(body);
             return ESP_FAIL;                          /* 连接断了: 没法回错误, 直接结束 */
         }
@@ -373,10 +372,7 @@ static esp_err_t h_creds(httpd_req_t *req)
     body[got] = 0;
 
     cJSON *j = cJSON_Parse(body);
-    {
-        volatile char *v = (volatile char *)body;
-        for (size_t i = 0; i < PROV_BODY_MAX + 1; i++) v[i] = 0;
-    }
+    cube_wipe(body, PROV_BODY_MAX + 1);
     free(body);
     if (j == NULL) return send_error(req, "400 Bad Request", "请求内容不是合法的 JSON");
 

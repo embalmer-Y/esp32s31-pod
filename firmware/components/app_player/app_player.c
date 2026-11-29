@@ -49,6 +49,7 @@
 #include "freertos/task.h"
 
 #include "cubecore.h"
+#include "pod_events.h"
 #include "mp3dec.h"
 #include "audio_mixer.h"
 #include "app_ncm.h"

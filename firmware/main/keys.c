@@ -10,7 +10,8 @@
 #include "esp_log.h"
 
 #include "cubecore.h"
-#include "settings.h"
+#include "pod_events.h"
+#include "app_settings.h"
 #include "ui_model.h"
 #include "ui_port_esp.h"
 
@@ -28,8 +29,8 @@ static void key_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ctx
         if (power) {
             /* 按住 1.5 秒时芯片通知; 再按住到 4 秒断电, 拦不住 —— 把没写的设置写下去 */
             ESP_LOGI(TAG, "power key held: saving settings before power-off%s",
-                     settings_dirty() ? "" : " (nothing to save)");
-            settings_save_now();
+                     app_settings_dirty() ? "" : " (nothing to save)");
+            app_settings_save_now();
         } else {
             bool off = !ui_port_screen_off();
             ESP_LOGI(TAG, "bottom key long-press: screen %s", off ? "off" : "on");

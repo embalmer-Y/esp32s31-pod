@@ -5,7 +5,7 @@
   L5  main              装配(main.c) + 应用控制器(shell) + 控制台
   L4  app_ui
   L3  app_ncm  app_player  app_session
-  L2  app_net  app_prov_web  app_audio  app_storage  app_board  credstore  app_kv
+  L2  app_net  app_prov_web  app_audio  app_storage  app_board  credstore  app_kv  app_settings
   L1  drv_display  drv_touch  drv_audio  drv_board
   L0  cubecore  boardcfg  minimp3  qrcodegen  pod_events(纯头: 全机事件词汇表)
 
@@ -36,7 +36,7 @@ LAYERS = {
     "drv_audio": 1, "drv_display": 1, "drv_touch": 1, "drv_board": 1,
     "app_audio": 2, "app_net": 2, "app_prov_web": 2, "app_storage": 2,
     "credstore": 2, "app_board": 2,
-    "app_kv": 2,                                                  # NVS 键值 + 延迟落盘(架构重构批次 B 建)
+    "app_kv": 2, "app_settings": 2,                               # NVS 键值存储 / 设置的保存(架构重构批次 B 建)
     "app_ncm": 3, "app_player": 3, "app_session": 3,
     "app_ui": 4,
 }

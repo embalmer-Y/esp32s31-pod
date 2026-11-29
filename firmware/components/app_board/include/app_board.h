@@ -22,7 +22,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <esp_err.h>
-#include "cube_event_bus.h"      /* cube_battery_t */
+#include "pod_events.h"      /* 事件号与事件类型(词汇表); 总线 API 见 cube_event_bus.h */
 
 #ifdef __cplusplus
 extern "C" {

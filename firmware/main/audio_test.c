@@ -25,6 +25,7 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 
+#include "cube_util.h"
 #include "audio_mixer.h"
 #include "audio_test.h"
 
@@ -63,8 +64,7 @@ esp_err_t audio_test_tone_fade(int hz, int ms, int vol, int fade_at_ms, int fade
     if (hz > 8000) hz = 8000;
     if (ms < 50) ms = 50;
     if (ms > 10000) ms = 10000;        /* 最长 10s: 本命令在 CLI 任务里同步跑 */
-    if (vol < 0) vol = 0;
-    if (vol > 100) vol = 100;
+    vol = cube_clamp(vol, 0, 100);
 
     if (s_tone == NULL) {
         audio_source_cfg_t cfg = {

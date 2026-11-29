@@ -23,6 +23,7 @@
 #include "freertos/semphr.h"
 
 #include "cubecore.h"
+#include "pod_events.h"
 #include "credstore.h"
 #include "trust.h"
 #include "app_ncm.h"
@@ -105,11 +106,6 @@ static struct {
 static cube_login_evt_t s_last_evt;         /* 上一次发出的事件(去重用) */
 static unsigned s_stack_hw = 0xFFFFFFFFu;   /* 做过动作后本任务的最小栈高水位 */
 
-static void wipe(void *p, size_t n)
-{
-    volatile uint8_t *v = p;
-    while (n--) *v++ = 0;
-}
 
 /* ==================== 凭据存储 ==================== */
 
@@ -130,7 +126,7 @@ static void store_init(void)
         return;
     }
     s_store_ready = credstore_init(&s_store, key) == CRED_RES_OK;
-    wipe(key, sizeof(key));
+    cube_wipe(key, sizeof(key));
     if (!s_store_ready) ESP_LOGE(TAG, "credstore init failed");
 }
 
@@ -207,7 +203,7 @@ static bool make_qr(const char *key)
     if (qr_buf_ready()) {
         snprintf(text, sizeof(text), NCM_LOGIN_QR_URL "%s", key);
         ok = cube_qr_encode(text, s_qr_next, QR_BITS_SIZE, &n);
-        wipe(text, sizeof(text));
+        cube_wipe(text, sizeof(text));
     }
     if (!ok) {
         ESP_LOGE(TAG, "login QR encode failed");
@@ -264,7 +260,7 @@ static void run_action(session_action_t act)
         bool ok = app_ncm_qr_unikey(key, sizeof(key)) == ESP_OK;
         if (ok) ok = make_qr(key);
         if (ok) memcpy(s_key, key, sizeof(s_key));
-        wipe(key, sizeof(key));
+        cube_wipe(key, sizeof(key));
         session_logic_key_result(&s_logic, ok);
         break;
     }
@@ -330,14 +326,14 @@ static void run_action(session_action_t act)
             } else {
                 session_logic_check_result(&s_logic, false, false, NULL, 0);
             }
-            wipe(cookie, sizeof(cookie));
+            cube_wipe(cookie, sizeof(cookie));
         }
         break;
     }
     case SESSION_ACT_SAVE_COOKIE:
         session_logic_save_result(&s_logic, cookie_save(s_pending));
         if (s_logic.state == SESSION_ST_LOGGED_IN) {
-            wipe(s_pending, sizeof(s_pending));
+            cube_wipe(s_pending, sizeof(s_pending));
             s_key[0] = 0;
         }
         break;
@@ -347,7 +343,7 @@ static void run_action(session_action_t act)
     default:
         break;
     }
-    if (!s_logic.pending_new) wipe(s_pending, sizeof(s_pending));   /* 没拿着新 cookie 就不留明文 */
+    if (!s_logic.pending_new) cube_wipe(s_pending, sizeof(s_pending));   /* 没拿着新 cookie 就不留明文 */
     unsigned hw = (unsigned)uxTaskGetStackHighWaterMark(NULL);
     if (hw < s_stack_hw) s_stack_hw = hw;
 }
@@ -379,7 +375,7 @@ static void handle_requests(void)
         s_req_logout = false;
         ESP_LOGI(TAG, "logout: %s", cookie_delete() ? "cookie deleted" : "cookie delete failed");
         session_logic_forget(&s_logic);
-        wipe(s_pending, sizeof(s_pending));
+        cube_wipe(s_pending, sizeof(s_pending));
         s_key[0] = 0;
     }
     if (s_creq.active) cookie_request_serve();

@@ -37,6 +37,7 @@ CMDS = ["help", "key", "mem", "memcheck", "tasks", "batt", "audio", "dac", "vol"
 EXACT = {"help", "key", "bl", "vol", "dac", "memcheck", "prov", "login", "tp"}   # 输出稳定, 逐字符比
 LOG_LINE = re.compile(r"^[IWEDV] \S")             # 异步日志行(去掉时间戳之后的样子)
 NUM = re.compile(r"-?\d+")
+HEX = re.compile(r"0x[0-9a-fA-F]+")
 
 
 def norm(lines):
@@ -52,10 +53,21 @@ def no_async(lines):
 UNORDERED = {"tasks"}                           # 行序每次启动可能不同(系统任务表的次序): 排序后再比
 
 
+STATE_LINES = {                            # 取决于"之前播过什么"的行: 只留标签(每行开头到第一个冒号 / 括号之前)
+    "play": ("  play 诊断:",),
+}
+
+
 def canon(cmd, lines):
     if cmd in EXACT:
         return lines
-    out = [NUM.sub("#", x) for x in lines]
+    out = []
+    for x in lines:
+        for prefix in STATE_LINES.get(cmd, ()):
+            if x.startswith(prefix):
+                x = prefix + " …"
+                break
+        out.append(NUM.sub("#", HEX.sub("#", x)))
     return sorted(out) if cmd in UNORDERED else out
 
 

@@ -51,7 +51,7 @@
 #include "mem_budget.h"
 #include "ui_port_esp.h"           /* ui_model.h 设备后端(本目录) */
 #include "flow.h"                 /* 启动流程: 哪一页、何时开配网窗口(本目录) */
-#include "settings.h"             /* 音量 / 亮度的保存(本目录) */
+#include "app_settings.h"          /* 音量 / 亮度的保存(L2 组件) */
 #include "keys.h"                 /* 按键的产品语义(本目录) */
 
 static const char *TAG = "main";
@@ -118,7 +118,7 @@ void app_main(void)
     setenv("TZ", CONFIG_ESP_POD_TZ, 1);
     tzset();
     /* 用户设置(音量、亮度; DESIGN.md §5.5): 读不出就告警、用默认值 */
-    if (settings_init() != ESP_OK) {
+    if (app_settings_init() != ESP_OK) {
         ESP_LOGW(TAG, "settings degraded: using defaults, changes will not be saved");
     }
     log_largest_internal("app_main");
@@ -144,7 +144,7 @@ void app_main(void)
         .channels = 2,
     };
     ESP_ERROR_CHECK(audio_mixer_init(&mcfg));
-    audio_mixer_set_master_volume(settings_volume());   /* 上次用的音量(没存过 = Kconfig 默认) */
+    audio_mixer_set_master_volume(app_settings_volume());   /* 上次用的音量(没存过 = Kconfig 默认) */
     /* 混音任务先起, 成功后才放行耳机: 否则耳机里是未初始化的数据 */
     ESP_ERROR_CHECK(audio_mixer_start());
     ESP_ERROR_CHECK(drv_audio_pa_set(true));
@@ -225,7 +225,7 @@ void app_main(void)
              * 2026-11-28): 全功能镜像启动 200ms 后 "spi_master: polling can't get buslock"
              * → 非法指针 free → 重启循环; 精简镜像只是时序上没撞上。 */
             if (lvgl_port_lock(0)) {              /* 0 = 一直等 */
-                drv_display_set_brightness(settings_brightness());   /* 上次用的亮度 */
+                drv_display_set_brightness(app_settings_brightness());   /* 上次用的亮度 */
                 lvgl_port_unlock();
             } else {
                 ESP_LOGW(TAG, "brightness: lvgl lock unavailable");

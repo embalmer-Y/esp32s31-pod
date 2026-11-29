@@ -5,5 +5,5 @@
 idf_component_register(
     SRCS "app_session.c" "session_logic.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES cubecore credstore app_ncm app_net esp_netif freertos esp_timer heap
+    PRIV_REQUIRES pod_events cubecore credstore app_ncm app_net esp_netif freertos esp_timer heap
 )

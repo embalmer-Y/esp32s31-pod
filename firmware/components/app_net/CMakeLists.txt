@@ -2,5 +2,5 @@
 idf_component_register(
     SRCS "app_net.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES cubecore esp_wifi esp_netif esp_event nvs_flash esp_timer
+    PRIV_REQUIRES pod_events cubecore esp_wifi esp_netif esp_event app_kv esp_timer
 )

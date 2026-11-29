@@ -4,6 +4,7 @@
  * 自己写的代码, 只依赖 cJSON(MIT, espressif/cjson 托管组件)。
  */
 #include "ncm_resp.h"
+#include "cube_util.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,18 +32,6 @@ static bool get_code(const cJSON *root, int *out)
     return false;
 }
 
-/* 按字符边界截断到 cap-1 字节: 不切断多字节字符 */
-static void copy_utf8(char *dst, size_t cap, const char *src)
-{
-    size_t n = strlen(src);
-    if (n >= cap) {
-        n = cap - 1;
-        while (n > 0 && (((unsigned char)src[n]) & 0xC0) == 0x80) n--;   /* 退到第一个被丢掉的字符的起点 */
-    }
-    memcpy(dst, src, n);
-    dst[n] = 0;
-}
-
 int ncm_resp_unikey(const char *json, char *out, size_t cap)
 {
     if (out == NULL || cap == 0) return -1;
@@ -67,13 +56,6 @@ int ncm_resp_unikey(const char *json, char *out, size_t cap)
     }
     cJSON_Delete(root);
     return rc;
-}
-
-/* 清掉 cookie 值(经 volatile 逐字节写, 防止被优化掉) */
-static void wipe(char *p, size_t n)
-{
-    volatile char *v = p;
-    while (n--) *v++ = 0;
 }
 
 /* ==================== cookie 罐("名=值; 名=值; …") ==================== */
@@ -291,7 +273,7 @@ ncm_qr_code_t ncm_resp_qr_poll(const char *json, const char *const *set_cookies,
                 (void)ncm_resp_cookie_jar_add(out_cookie, cap, set_cookies[i]);
             }
         }
-        if (out_cookie[0] == 0) wipe(out_cookie, cap);   /* 没收到: 不留半截 */
+        if (out_cookie[0] == 0) cube_wipe(out_cookie, cap);   /* 没收到: 不留半截 */
     }
     cJSON_Delete(root);
     return res;
@@ -357,7 +339,7 @@ int ncm_resp_account(const char *json, ncm_account_resp_t *out)
         if (cJSON_IsNumber(uid)) out->uid = (uint64_t)uid->valuedouble;
         const cJSON *nick = cJSON_GetObjectItemCaseSensitive(prof, "nickname");
         if (cJSON_IsString(nick) && nick->valuestring != NULL) {
-            copy_utf8(out->nickname, sizeof(out->nickname), nick->valuestring);
+            cube_utf8_copy(out->nickname, sizeof(out->nickname), nick->valuestring);
         }
     }
     cJSON_Delete(root);
@@ -533,7 +515,7 @@ static void take_artist(const cJSON *song, char *out, size_t cap)
     if (!cJSON_IsArray(arr) || cJSON_GetArraySize(arr) == 0) arr = cJSON_GetObjectItemCaseSensitive(song, "artists");
     const cJSON *first = cJSON_GetArrayItem(arr, 0);
     const cJSON *nm = cJSON_GetObjectItemCaseSensitive(first, "name");
-    if (cJSON_IsString(nm) && nm->valuestring != NULL) copy_utf8(out, cap, nm->valuestring);
+    if (cJSON_IsString(nm) && nm->valuestring != NULL) cube_utf8_copy(out, cap, nm->valuestring);
     else out[0] = 0;
 }
 
@@ -586,7 +568,7 @@ int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max, si
             o->id = id;
             o->fee = -1;
             const cJSON *nm = cJSON_GetObjectItemCaseSensitive(s, "name");
-            if (cJSON_IsString(nm) && nm->valuestring != NULL) copy_utf8(o->name, sizeof(o->name), nm->valuestring);
+            if (cJSON_IsString(nm) && nm->valuestring != NULL) cube_utf8_copy(o->name, sizeof(o->name), nm->valuestring);
             take_artist(s, o->artist, sizeof(o->artist));
             uint64_t dt = 0;
             if (json_u64(cJSON_GetObjectItemCaseSensitive(s, "dt"), &dt)) o->duration_ms = (uint32_t)dt;

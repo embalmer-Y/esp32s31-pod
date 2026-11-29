@@ -2,5 +2,5 @@
 idf_component_register(
     SRCS "app_storage.c"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES cubecore boardcfg sdmmc fatfs vfs esp_driver_gpio
+    PRIV_REQUIRES pod_events cubecore boardcfg sdmmc fatfs vfs esp_driver_gpio
 )

@@ -1,2 +1,2 @@
+/* 宿主桩: 被测的 cubecore 文件只用到类型, 不调任务 API */
 #pragma once
-/* 宿主桩: soul_mem 不直接用 task API */

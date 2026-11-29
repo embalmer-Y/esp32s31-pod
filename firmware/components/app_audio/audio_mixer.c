@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "drv_audio.h"
 #include "cubecore.h"
+#include "pod_events.h"
 #include "cube_pcm.h"
 
 static const char *TAG = "mixer";

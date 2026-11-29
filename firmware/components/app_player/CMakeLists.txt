@@ -5,6 +5,6 @@
 idf_component_register(
     SRCS "app_player.c" "player_logic.c"
     INCLUDE_DIRS "include"
-    REQUIRES cubecore
+    REQUIRES cubecore pod_events
     PRIV_REQUIRES app_ncm app_audio minimp3 esp_http_client esp-tls freertos esp_timer
 )

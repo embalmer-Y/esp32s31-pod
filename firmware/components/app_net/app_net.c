@@ -35,10 +35,11 @@
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_event.h"
-#include "nvs.h"
+#include "app_kv.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "cubecore.h"
+#include "pod_events.h"
 
 static const char *TAG = "net";
 
@@ -50,8 +51,7 @@ static const char *TAG = "net";
 
 #define AP_SCAN_MAX 32               /* 一次扫描最多保留多少个热点 */
 
-/* WiFi 凭据存在我们自己的 NVS 键里(见文件头) */
-#define CRED_NVS_NS    "esp-pod"
+/* WiFi 凭据存在我们自己的 NVS 键里(见文件头): 命名空间是 app_kv 的 APP_KV_NS, 键名不变 */
 #define CRED_NVS_KEY   "wifi_sta"
 #define CRED_MAGIC     0x31574643u   /* "CFW1" */
 
@@ -76,12 +76,7 @@ static volatile bool s_ap_on;
 static volatile bool s_trying;         /* 一次试连进行中(发起到提交/失败) */
 static volatile bool s_try_pending;    /* 自开机起发起过还没提交的试连: 驱动内存里的配置不是已保存的那份 */
 
-/* 栈上出现过密码的副本用完即清(经 volatile 逐字节写, 防止被优化掉) */
-static void wipe(void *p, size_t n)
-{
-    volatile uint8_t *v = (volatile uint8_t *)p;
-    while (n--) *v++ = 0;
-}
+/* 栈上出现过密码的副本用完即清: cube_wipe(cubecore) */
 
 /* ==================== WiFi 凭据的持久化 ==================== */
 
@@ -100,23 +95,17 @@ static esp_err_t creds_save(const wifi_config_t *cfg)
     memcpy(c.ssid, cfg->sta.ssid, sl);
     memcpy(c.password, cfg->sta.password, pl);
 
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(CRED_NVS_NS, NVS_READWRITE, &h);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(h, CRED_NVS_KEY, &c, sizeof(c));
-        if (err == ESP_OK) err = nvs_commit(h);
-        if (err == ESP_OK) {
-            wifi_cred_t back;
-            size_t len = sizeof(back);
-            err = nvs_get_blob(h, CRED_NVS_KEY, &back, &len);
-            if (err == ESP_OK && (len != sizeof(back) || memcmp(&back, &c, sizeof(c)) != 0)) {
-                err = ESP_ERR_INVALID_STATE;
-            }
-            wipe(&back, sizeof(back));
+    esp_err_t err = app_kv_set_blob(APP_KV_NS, CRED_NVS_KEY, &c, sizeof(c));
+    if (err == ESP_OK) {                      /* 再读回来逐字节比一遍(app_kv 只核对了长度) */
+        wifi_cred_t back;
+        size_t len = 0;
+        err = app_kv_get_blob(APP_KV_NS, CRED_NVS_KEY, &back, sizeof(back), &len);
+        if (err == ESP_OK && (len != sizeof(back) || memcmp(&back, &c, sizeof(c)) != 0)) {
+            err = ESP_ERR_INVALID_STATE;
         }
-        nvs_close(h);
+        cube_wipe(&back, sizeof(back));
     }
-    wipe(&c, sizeof(c));
+    cube_wipe(&c, sizeof(c));
     return err;
 }
 
@@ -125,14 +114,9 @@ static esp_err_t creds_save(const wifi_config_t *cfg)
 static esp_err_t creds_load(wifi_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(CRED_NVS_NS, NVS_READONLY, &h);
-    if (err != ESP_OK) return (err == ESP_ERR_NVS_NOT_FOUND) ? ESP_ERR_NOT_FOUND : err;
-
     wifi_cred_t c;
-    size_t len = sizeof(c);
-    err = nvs_get_blob(h, CRED_NVS_KEY, &c, &len);
-    nvs_close(h);
+    size_t len = 0;
+    esp_err_t err = app_kv_get_blob(APP_KV_NS, CRED_NVS_KEY, &c, sizeof(c), &len);
     if (err == ESP_OK &&
         (len != sizeof(c) || c.magic != CRED_MAGIC || c.ssid_len == 0 || c.ssid_len > 32 ||
          c.pass_len > 64)) {
@@ -142,8 +126,8 @@ static esp_err_t creds_load(wifi_config_t *cfg)
         memcpy(cfg->sta.ssid, c.ssid, c.ssid_len);
         memcpy(cfg->sta.password, c.password, c.pass_len);
     }
-    wipe(&c, sizeof(c));
-    return (err == ESP_ERR_NVS_NOT_FOUND) ? ESP_ERR_NOT_FOUND : err;
+    cube_wipe(&c, sizeof(c));
+    return err;
 }
 
 /* 把已保存的凭据交给驱动(没有就清空驱动里的配置)。调用方负责保证此刻适合 set_config */
@@ -166,19 +150,12 @@ static void apply_saved_credentials(void)
         ESP_LOGI(TAG, "no saved credentials (%s); driver config cleared (%s)", esp_err_to_name(err),
                  esp_err_to_name(serr));
     }
-    wipe(&cfg, sizeof(cfg));
+    cube_wipe(&cfg, sizeof(cfg));
 }
 
 esp_err_t app_net_forget_credentials(void)
 {
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(CRED_NVS_NS, NVS_READWRITE, &h);
-    if (err == ESP_OK) {
-        err = nvs_erase_key(h, CRED_NVS_KEY);
-        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
-        if (err == ESP_OK) err = nvs_commit(h);
-        nvs_close(h);
-    }
+    esp_err_t err = app_kv_erase(APP_KV_NS, CRED_NVS_KEY);
     if (err != ESP_OK) return err;
     s_try_pending = false;
     if (s_inited) {
@@ -199,7 +176,7 @@ esp_err_t app_net_save_dummy_credentials(void)
     memcpy(cfg.sta.ssid, ssid, sizeof(ssid) - 1);
     memcpy(cfg.sta.password, pass, sizeof(pass) - 1);
     esp_err_t err = creds_save(&cfg);
-    wipe(&cfg, sizeof(cfg));
+    cube_wipe(&cfg, sizeof(cfg));
     return err;
 }
 
@@ -361,7 +338,7 @@ esp_err_t app_net_ap_enable(const char *ssid, const char *password, uint8_t max_
     ap.ap.pmf_cfg.required = false;          /* 只用 WPA2, 兼容旧手机 */
     ap.ap.pmf_cfg.capable = false;
     err = esp_wifi_set_config(WIFI_IF_AP, &ap);
-    wipe(&ap, sizeof(ap));
+    cube_wipe(&ap, sizeof(ap));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ap enable: set ap config %s", esp_err_to_name(err));
         return err;
@@ -415,7 +392,7 @@ esp_err_t app_net_try_credentials(const char *ssid, const char *password)
     memcpy(cfg.sta.ssid, ssid, sl);
     if (pl > 0) memcpy(cfg.sta.password, password, pl);
     err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
-    wipe(&cfg, sizeof(cfg));
+    cube_wipe(&cfg, sizeof(cfg));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "provisioning try: set config %s", esp_err_to_name(err));
         return err;
@@ -446,7 +423,7 @@ esp_err_t app_net_commit_credentials(void)
     memcpy(ssid, cur.sta.ssid, 32);
     ssid[32] = 0;
     err = creds_save(&cur);
-    wipe(&cur, sizeof(cur));
+    cube_wipe(&cur, sizeof(cur));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "provisioning commit failed: %s", esp_err_to_name(err));
         return err;
@@ -578,7 +555,7 @@ esp_err_t app_net_start(void)
         ESP_LOGW(TAG, "saved credentials unreadable (%s): provisioning needed",
                  esp_err_to_name(cerr));
     }
-    wipe(&cur_cfg, sizeof(cur_cfg));
+    cube_wipe(&cur_cfg, sizeof(cur_cfg));
 
     /* PS_NONE(esp-cube S31 实证, 沿用): PS_MIN_MODEM 的周期性唤醒/DTIM 突发使流媒体
      * 卡顿(实测数据流 5s 窗口从 868KB 掉半直至断流 14s)。esp-pod 是电池设备, 省电与

@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "cubecore.h"
+#include "pod_events.h"
 #include "app_net.h"
 #include "app_prov_web.h"
 #include "app_session.h"

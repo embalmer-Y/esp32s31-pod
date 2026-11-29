@@ -23,7 +23,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "cube_event_bus.h"
+#include "cube_log.h"
 #include "cube_tasks.h"
+#include "pod_events.h"
 #include "drv_board.h"
 #include "board_logic.h"
 
@@ -51,10 +54,10 @@ static volatile bool s_time_synced;  /* 时间可信(本次上电内校过, 或�
 static volatile bool s_rtc_req;      /* 要把系统时间回写 RTC */
 static int s_time_source;            /* app_board_time_source() */
 
+/* 同类错误日志限频: 每个槽 ERR_LOG_MS 内最多打一次 */
 static void log_throttle(int slot, uint32_t now_ms, const char *what, esp_err_t err)
 {
-    if (s_err_last_ms[slot] == 0 || now_ms - s_err_last_ms[slot] >= ERR_LOG_MS) {
-        s_err_last_ms[slot] = now_ms;
+    if (cube_log_elapsed_ms(&s_err_last_ms[slot], now_ms, ERR_LOG_MS)) {
         ESP_LOGW(TAG, "%s failed: %s", what, esp_err_to_name(err));
     }
 }

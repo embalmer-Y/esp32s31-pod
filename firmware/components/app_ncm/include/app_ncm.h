@@ -26,7 +26,7 @@
 #include <esp_err.h>
 #include "freertos/FreeRTOS.h"
 
-#include "cube_event_bus.h"    /* cube_lib_state_t */
+#include "pod_events.h"      /* 事件号与事件类型(词汇表); 总线 API 见 cube_event_bus.h */
 #include "ncm_resp.h"
 
 #ifdef __cplusplus

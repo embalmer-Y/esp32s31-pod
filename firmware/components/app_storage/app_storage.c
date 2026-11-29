@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include "esp_log.h"
 #include "cubecore.h"
+#include "pod_events.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"

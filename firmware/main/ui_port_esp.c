@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "cubecore.h"
+#include "pod_events.h"
 #include "audio_mixer.h"
 #include "app_board.h"
 #include "app_net.h"
@@ -40,7 +41,7 @@
 #include "drv_board.h"
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
-#include "settings.h"
+#include "app_settings.h"
 #include "ui_port_esp.h"
 
 static const char *TAG = "uiport";
@@ -70,11 +71,10 @@ static void unlock_model(void)
     if (s_ui_ready) lvgl_port_unlock();
 }
 
+/* 模型里的字符串字段: 按字符边界截断(歌名、歌手、昵称是 UTF-8, 按字节截会留下半个字符) */
 static void copy_str(char *dst, size_t cap, const char *src)
 {
-    if (src == NULL) src = "";
-    strncpy(dst, src, cap - 1);
-    dst[cap - 1] = 0;
+    (void)cube_utf8_copy(dst, cap, src);
 }
 
 /* 界面契约里的登录状态与事件总线上的必须是同一套数值(转成 int 比较: 不同枚举类型直接比较
@@ -280,7 +280,7 @@ esp_err_t ui_port_init(void)
 {
     memset(&s_model, 0, sizeof(s_model));
     s_model.volume = audio_mixer_get_master_volume();
-    s_model.brightness = settings_brightness();
+    s_model.brightness = app_settings_brightness();
     s_model.battery_pct = 0xFF;
     s_model.net = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
     s_model.page = UI_PAGE_NET;
@@ -452,7 +452,7 @@ static void tp_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     esp_err_t err = esp_lcd_touch_read_data(s_tp);
     if (err != ESP_OK) {
         s_tp_read_fail++;
-        if (s_tp_read_fail == 1 || s_tp_read_fail % 500 == 0) {
+        if (cube_log_every_n(s_tp_read_fail, 500)) {      /* 第 1 次和之后每 500 次 */
             ESP_LOGW(TAG, "touch read failed (%s, %u times)", esp_err_to_name(err),
                      (unsigned)s_tp_read_fail);
         }
@@ -555,10 +555,9 @@ const ui_model_t *ui_model(void)
  * hint = 这次要不要弹音量提示(熄屏时不弹) */
 static void apply_volume(int percent, bool hint)
 {
-    if (percent < 0) percent = 0;
-    if (percent > 100) percent = 100;
+    percent = cube_clamp(percent, 0, 100);
     audio_mixer_set_master_volume(percent);
-    settings_set_volume(percent);
+    app_settings_set_volume(percent);
     if (hint) s_model.volume_seq++;
 }
 
@@ -576,8 +575,7 @@ void ui_ctl_volume_step(int delta)
  * 互斥量, 在 LVGL 任务自己的回调里再锁一次不死锁) */
 void ui_ctl_set_brightness(int percent)
 {
-    if (percent < 0) percent = 0;
-    if (percent > 100) percent = 100;
+    percent = cube_clamp(percent, 0, 100);
     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
         esp_err_t err = drv_display_set_brightness(percent);
         lvgl_port_unlock();
@@ -586,7 +584,7 @@ void ui_ctl_set_brightness(int percent)
             return;
         }
         s_model.brightness = percent;
-        settings_set_brightness(percent);
+        app_settings_set_brightness(percent);
     } else {
         ESP_LOGW(TAG, "brightness: lvgl lock timeout");
     }

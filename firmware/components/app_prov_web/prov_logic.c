@@ -2,6 +2,7 @@
  * prov_logic.c —— 网页配网的判定逻辑实现(规则说明见 prov_logic.h)
  */
 #include "prov_logic.h"
+#include "cube_util.h"      /* cube_utf8_seq_len: 热点名净化时的 UTF-8 校验 */
 
 #include <stdio.h>
 #include <string.h>
@@ -254,30 +255,6 @@ int prov_rssi_bars(int rssi)
 
 /* ==================== 热点名显示 ==================== */
 
-/* 从 p 起是不是一段合法且完整的 UTF-8 序列: 返回字节数(1~4), 非法/不完整返回 0 */
-static int utf8_seq(const char *p, size_t left)
-{
-    const unsigned char *u = (const unsigned char *)p;
-    if (left == 0) return 0;
-    if (u[0] < 0x80) return 1;
-    int n;
-    uint32_t cp;
-    uint32_t lo;
-    if ((u[0] & 0xE0) == 0xC0)      { n = 2; cp = u[0] & 0x1Fu; lo = 0x80u; }
-    else if ((u[0] & 0xF0) == 0xE0) { n = 3; cp = u[0] & 0x0Fu; lo = 0x800u; }
-    else if ((u[0] & 0xF8) == 0xF0) { n = 4; cp = u[0] & 0x07u; lo = 0x10000u; }
-    else return 0;                              /* 续字节打头, 或 0xF8 以上 */
-    if (left < (size_t)n) return 0;
-    for (int i = 1; i < n; i++) {
-        if ((u[i] & 0xC0) != 0x80) return 0;
-        cp = (cp << 6) | (u[i] & 0x3Fu);
-    }
-    if (cp < lo) return 0;                      /* 过长编码 */
-    if (cp >= 0xD800u && cp <= 0xDFFFu) return 0;   /* 代理区 */
-    if (cp > 0x10FFFFu) return 0;
-    return n;
-}
-
 char *prov_sanitize_utf8(const char *src, size_t src_len, char *dst, size_t dst_cap)
 {
     size_t o = 0;
@@ -285,7 +262,7 @@ char *prov_sanitize_utf8(const char *src, size_t src_len, char *dst, size_t dst_
     if (src != NULL) {
         for (size_t i = 0; i < src_len; ) {
             unsigned char c = (unsigned char)src[i];
-            int n = utf8_seq(src + i, src_len - i);
+            int n = cube_utf8_seq_len(src + i, src_len - i);
             bool ctrl = (n == 1 && (c < 0x20 || c == 0x7F));
             size_t need = (n > 0) ? (size_t)n : 3;   /* 合法序列原样拷; 非法字节 → U+FFFD */
             if (o + need >= dst_cap) break;   /* 放不下就停, 留 1 字节给 NUL */

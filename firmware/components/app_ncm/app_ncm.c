@@ -36,7 +36,6 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
-#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"    /* xTaskCreatePinnedToCoreWithCaps(PSRAM 栈) */
 #include "freertos/queue.h"
@@ -47,6 +46,8 @@
 #include <fcntl.h>
 #include <sys/select.h>
 #include "cubecore.h"
+#include "pod_events.h"
+#include "app_kv.h"
 #include "cJSON.h"
 
 static const char *TAG = "ncm";
@@ -204,8 +205,7 @@ static void host_pick_if_stale(void)
 /* ==================== 官方客户端的请求样式(明文 api 路径用) ==================== */
 
 #if NCM_LOGIN_PLAIN
-#define DEV_ID_NVS_NS   "esp-pod"       /* 与 app_net 的 WiFi 凭据同一个命名空间, 不同的键 */
-#define DEV_ID_NVS_KEY  "ncm_device_id"
+#define DEV_ID_NVS_KEY  "ncm_device_id" /* 命名空间是 app_kv 的 APP_KV_NS(与 WiFi 凭据、音量亮度共用) */
 
 #define DEV_ID_CHARS     52              /* api-enhanced 的 generateDeviceId(): 52 个大写十六进制字符 */
 static char s_device_id[DEV_ID_CHARS + 1];  /* 首次用时随机生成并存进 NVS */
@@ -219,25 +219,21 @@ static void rand_hex(char *out, size_t chars)
     out[chars] = 0;
 }
 
-/* 设备 id: 官方客户端装好后一直不变, 我们也第一次生成后存起来(不做就是每次开机一台"新设备") */
+/* 设备 id: 官方客户端装好后一直不变, 我们也第一次生成后存起来(不做就是每次开机一台"新设备")。
+ *
+ * 2026-11-29 修复(架构重构批次 B, 板上证实的缺陷): 这段原来是
+ *     size_t len = sizeof(s_device_id) - 1;  nvs_get_str(h, key, s_device_id, &len);
+ *     if (err == ESP_OK && len == DEV_ID_CHARS) …
+ * nvs_get_str 的长度含结尾的 0(乐鑫头文件写明), 52 个字符的 id 要 53 字节: 容量给少了 → 每次
+ * ESP_ERR_NVS_INVALID_LENGTH → 走"重新生成"的分支 —— 也就是从 M2 起每次开机都在换设备 id。
+ * 现在容量给整个缓冲、按字符串长度判断。 */
 static const char *device_id(void)
 {
     if (s_device_id[0] != 0) return s_device_id;
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(DEV_ID_NVS_NS, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
-        rand_hex(s_device_id, DEV_ID_CHARS);  /* 存不了就这次开机先凑合 */
-        return s_device_id;
-    }
-    size_t len = sizeof(s_device_id) - 1;
-    err = nvs_get_str(h, DEV_ID_NVS_KEY, s_device_id, &len);
-    if (err == ESP_OK && len == DEV_ID_CHARS) {
-        s_device_id[DEV_ID_CHARS] = 0;
-    } else {
-        rand_hex(s_device_id, DEV_ID_CHARS);
-        if (nvs_set_str(h, DEV_ID_NVS_KEY, s_device_id) == ESP_OK) (void)nvs_commit(h);
-    }
-    nvs_close(h);
+    esp_err_t err = app_kv_get_str(APP_KV_NS, DEV_ID_NVS_KEY, s_device_id, sizeof(s_device_id));
+    if (err == ESP_OK && strlen(s_device_id) == DEV_ID_CHARS) return s_device_id;   /* 存过: 沿用 */
+    rand_hex(s_device_id, DEV_ID_CHARS);
+    (void)app_kv_set_str(APP_KV_NS, DEV_ID_NVS_KEY, s_device_id);   /* 存不了: 这次开机先凑合, 下次再存 */
     return s_device_id;
 }
 
@@ -296,8 +292,7 @@ typedef struct {
 static void set_cookies_free(ncm_set_cookies_t *sc)
 {
     for (int i = 0; i < sc->n; i++) {
-        volatile char *v = sc->v[i];
-        for (char *p = sc->v[i]; *p; p++) *v++ = 0;
+        cube_wipe(sc->v[i], strlen(sc->v[i]));
         free(sc->v[i]);
     }
     sc->n = 0;
@@ -397,8 +392,7 @@ static esp_err_t ncm_post_once(int hidx, const char *host, const char *api_path,
     esp_err_t err = esp_http_client_open(http, payload_len);
     t_open = esp_timer_get_time();
     if (cookie != NULL) {
-        volatile char *v = cookie;
-        for (char *p = cookie; *p; p++) *v++ = 0;
+        cube_wipe(cookie, strlen(cookie));
         free(cookie);
     }
     if (err == ESP_OK) {
