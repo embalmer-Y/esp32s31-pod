@@ -23,6 +23,11 @@ void ui_port_set_page(ui_page_t page);
 /* LVGL 已启动(字符串写入从此要与 LVGL 任务互斥); app_ui_start 成功后调用一次 */
 void ui_port_ui_ready(void);
 
+/* 熄屏 / 亮屏(底部按键长按, main/keys.c): 熄屏时面板关显示、不再刷屏、触摸不响应; 播放照常。
+ * 自己拿 LVGL 锁, 可在别的任务里调。没做成(没有屏幕)时状态不变, 只打告警 */
+void ui_port_set_screen_off(bool off);
+bool ui_port_screen_off(void);
+
 /* CLI 排障: 读一拍触摸 / 边沿日志开关 / 累计读失败次数 */
 esp_err_t ui_port_touch_sample(drv_touch_sample_t *out);
 /* 调试: 注入一次触摸 —— dur_ms 内从 (x0, y0) 匀速移到 (x1, y1) 然后松开(点一下 = 起终点相同) */

@@ -3,7 +3,7 @@
  *
  *   标题"网易云音乐"(固定在顶上) / 可滚动的列表: 歌单名、首数和昵称、"播放全部"按钮、
  *   一行行歌(序号 / 歌名 / 歌手 / 时长) / 正在播的时候底部浮出迷你播放条(图标、歌名、
- *   下一首、播放暂停) / 提示(2 秒自动消失)。
+ *   下一首、播放暂停) / 提示(2 秒自动消失; 控件是全机共用的 ui_hint, 在 ui_pages.c)。
  *
  * 圆屏(460×460, 可见范围是直径 460 的圆)带来的取舍(2026-11-28 实现时定, DESIGN.md §3.2 ③ 已记):
  *   - 设计图是方屏: 顶部的状态行(设置、电量)放在圆的尖角上, 放不下 —— 电量、设置菜单归 M4;
@@ -39,11 +39,6 @@
 #define BAR_X          100
 #define BAR_Y          376             /* 底边在 y=428 */
 #define BTN_PX         44
-#define TOAST_W        320
-#define TOAST_H        44
-#define TOAST_X        70
-#define TOAST_Y        314
-#define TOAST_MS       2000
 #define LINE_H         27              /* 18px 字库的行高 */
 #define ICON_PX        20              /* 行里的音柱图标 */
 #define BIGICON_PX     24              /* 迷你条按钮里的图标 */
@@ -78,21 +73,16 @@ static lv_obj_t *s_bar_icon;            /* 画布: 音柱 */
 static lv_obj_t *s_bar_title;
 static lv_obj_t *s_bar_next;            /* 画布: 下一首 */
 static lv_obj_t *s_bar_toggle;          /* 画布: 播放 / 暂停 */
-static lv_obj_t *s_toast;
-static lv_obj_t *s_toast_label;
 static row_t s_rows[ROWS];
 
 static char c_head_sub[96];
 static char c_head_name[96];
 static char c_bar_title[96];
 static char c_msg[96];
-static char c_toast[64];
 static uint32_t c_count = 0xFFFFFFFFu;
 static uint32_t c_toast_seq;
 static bool c_bar_on;
 static bool c_bar_paused = true;        /* 按钮上的图标现在画的是"播放"(暂停时才这么画) */
-static bool c_toast_on;
-static int32_t c_toast_at;
 static bool c_skel_on;                  /* 这几个缓存记的是"控件现在是不是藏着", 初值要和建控件时一致 */
 static bool c_msg_on;
 static bool c_btn_all_on;
@@ -484,21 +474,6 @@ static void create(lv_obj_t *root, int w, int h)
     lv_obj_add_event_cb(btn_toggle, bar_toggle_clicked, LV_EVENT_CLICKED, NULL);
     s_bar_toggle = make_icon(btn_toggle, BIGICON_PX, 10, 10, UI_ICON_PLAY, UI_C_TEXT, UI_C_PRIMARY);
     lv_obj_set_hidden(s_bar, true);
-
-    /* ---- 提示 ---- */
-    s_toast = lv_obj_create(root);
-    lv_obj_set_pos(s_toast, TOAST_X, TOAST_Y);
-    lv_obj_set_size(s_toast, TOAST_W, TOAST_H);
-    lv_obj_set_style_radius(s_toast, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_toast, lv_color_hex(0x333333), 0);
-    lv_obj_set_style_bg_opa(s_toast, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_toast, 0, 0);
-    lv_obj_set_style_pad_all(s_toast, 0, 0);
-    s_toast_label = ui_util_label(s_toast, UI_C_TEXT, "");
-    lv_obj_center(s_toast_label);
-    lv_obj_set_width(s_toast_label, TOAST_W - 24);
-    lv_label_set_long_mode(s_toast_label, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_hidden(s_toast, true);
 }
 
 static void refresh(void)
@@ -572,17 +547,10 @@ static void refresh(void)
         }
     }
 
-    /* ---- 提示: 来一条显示 2 秒 ---- */
+    /* ---- 提示: 来一条显示 2 秒(控件和计时在 ui_pages.c, 与音量提示共用) ---- */
     if (m->toast_seq != c_toast_seq) {
         c_toast_seq = m->toast_seq;
-        ui_util_set_text_if_changed(s_toast_label, c_toast, sizeof(c_toast), toast_text(m->toast));
-        c_toast_on = (m->toast != UI_TOAST_NONE);
-        c_toast_at = lv_tick_get();
-        lv_obj_set_hidden(s_toast, !c_toast_on);
-    }
-    if (c_toast_on && lv_tick_elaps(c_toast_at) > TOAST_MS) {
-        c_toast_on = false;
-        lv_obj_set_hidden(s_toast, true);
+        ui_hint_text(toast_text(m->toast));
     }
 }
 

@@ -10,7 +10,7 @@
  *   mem / memcheck / tasks          内存: 预算审计+分域水位 / 堆完整性 / 各任务栈高水位与栈位置
  *   batt                            电池/充电读数(直读 PMIC; VBUS 电压可当"屏幕电流表")
  *   rtc | rtcset <unix秒>           RTC/系统时间 | 断网校时
- *   key                             底部按键状态
+ *   key [sim <power|bottom> <click|long>]   底部按键与熄屏状态 | 模拟一次按键(发与真按键同一个事件)
  *   tp | tplog <0|1>                读一拍触摸(原始坐标+屏幕坐标) | 触摸边沿日志开关
  *   tone [Hz] [ms] [音量%]          耳机测试音(走完整播放链路; 默认 440 2000 30)
  *                                  末尾加 "fade <第几ms> <淡出ms>": 放到那儿时由混音器淡出后停(核对停声淡出, 不联网)
@@ -66,6 +66,7 @@
 #include "app_board.h"
 #include "app_storage.h"
 #include "ui_model.h"
+#include "ui_port_esp.h"           /* ui_port_screen_off: 熄屏状态 */
 #include "mem_budget.h"
 #include "display_debug.h"
 #include "audio_test.h"
@@ -187,10 +188,34 @@ static void cmd_rtcset(char *arg)
     if (err == ESP_OK) cmd_rtc();
 }
 
-static void cmd_key(void)
+static void cmd_key(char *arg)
 {
-    printf("  key: bottom raw=%d stable_down=%d(电源键只有短/长按事件, 无按住态; 按键时看 KEY 日志行)\n",
-           drv_board_btn_pressed(), app_board_key_down(CUBE_KEY_BOTTOM));
+    if (arg == NULL) {
+        printf("  key: bottom raw=%d stable_down=%d screen=%s(电源键只有短/长按事件, 无按住态; 按键时看 KEY 日志行)\n",
+               drv_board_btn_pressed(), app_board_key_down(CUBE_KEY_BOTTOM),
+               ui_port_screen_off() ? "off" : "on");
+        return;
+    }
+    /* 模拟: 发与板级监测同一个 CUBE_EVT_KEY, 之后走的是与真按键完全相同的语义(main/keys.c)。
+     * 手指能按到的只有硬件那一段(消抖、电源管理芯片的中断), 这一段只能人手验证 */
+    bool power, hold;
+    if (strcmp(arg, "sim power click") == 0)       { power = true;  hold = false; }
+    else if (strcmp(arg, "sim power long") == 0)   { power = true;  hold = true;  }
+    else if (strcmp(arg, "sim bottom click") == 0) { power = false; hold = false; }
+    else if (strcmp(arg, "sim bottom long") == 0)  { power = false; hold = true;  }
+    else {
+        printf("  用法: key sim <power|bottom> <click|long>\n");
+        return;
+    }
+    printf("  KEY %s %s (simulated)\n", power ? "power" : "bottom", hold ? "long-press" : "click");
+    cube_key_evt_t e = {
+        .key = power ? CUBE_KEY_POWER : CUBE_KEY_BOTTOM,
+        .act = hold ? CUBE_KEY_LONG_PRESS : CUBE_KEY_CLICK,
+    };
+    esp_err_t err = cube_event_publish(CUBE_EVT_KEY, &e, sizeof(e));
+    if (err != ESP_OK) printf("  key sim: %s\n", esp_err_to_name(err));
+    printf("  现在: vol=%d%% screen=%s\n", audio_mixer_get_master_volume(),
+           ui_port_screen_off() ? "off" : "on");
 }
 
 /* ==================== 触摸 ==================== */
@@ -267,7 +292,7 @@ static void cmd_vol(char *arg)
     int pct = atoi(arg);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    audio_mixer_set_master_volume(pct);
+    ui_ctl_set_volume(pct);           /* 与按键同一条路: 生效 + 存盘 + 弹音量提示 */
     printf("  vol: %d%%\n", pct);
 }
 
@@ -1162,7 +1187,7 @@ static void handle_line(char *line)
         printf("  mem            内存预算审计+分域水位 | memcheck 堆完整性 | tasks 各任务栈高水位与栈位置(内部/PSRAM)\n"
                "  batt           电池/充电读数(VBUS 电压可当屏幕电流表: 全白比全黑低 50~60mV)\n"
                "  rtc            RTC/系统时间 | rtcset <unix秒> 断网校时\n"
-               "  key            底部按键状态\n"
+               "  key [sim <power|bottom> <click|long>]   底部按键与熄屏状态 | 模拟一次按键(与真按键同一个事件)\n"
                "  tp             读一拍触摸(原始坐标+屏幕坐标) | tplog <0|1> 触摸边沿日志开关\n"
                "  tone [Hz] [ms] [音量%%]   耳机测试音(默认 440 2000 30; 第一次用小音量)\n"
                "                             末尾加 fade <第几ms> <淡出ms>: 放到那儿时由混音器淡出后停(不联网, 核对停声淡出)\n"
@@ -1204,7 +1229,7 @@ static void handle_line(char *line)
     } else if (strcmp(line, "rtcset") == 0) {
         cmd_rtcset(arg);
     } else if (strcmp(line, "key") == 0) {
-        cmd_key();
+        cmd_key(arg);
     } else if (strcmp(line, "tp") == 0) {
         cmd_tp();
     } else if (strcmp(line, "tplog") == 0) {

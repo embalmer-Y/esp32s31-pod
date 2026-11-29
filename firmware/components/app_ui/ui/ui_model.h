@@ -149,6 +149,7 @@ typedef struct {
     int32_t player_index;       /* 当前这首的序号; -1 = 没在播 */
     ui_toast_t toast;           /* 待显示的提示(NONE = 没有或已过期) */
     uint32_t toast_seq;         /* 每来一条新提示 +1(同一种提示连着来两次也要重新计时) */
+    uint32_t volume_seq;        /* 每调一次音量 +1(值可能没变, 比如已经在最大; 熄屏时不加): 页面显示 2 秒音量提示 */
 } ui_model_t;
 
 /* 只读快照 */
@@ -156,6 +157,7 @@ const ui_model_t *ui_model(void);
 
 /* 控制请求(设备后端实现) */
 void ui_ctl_set_volume(int percent);
+void ui_ctl_volume_step(int delta);      /* 按键调音量: 一次 +5 / −5(到 0 或 100 停住) */
 void ui_ctl_set_brightness(int percent);
 void ui_ctl_login_refresh(void);       /* 用户点了"刷新二维码" */
 

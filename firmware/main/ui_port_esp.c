@@ -11,6 +11,7 @@
  *   - 【字符串与二维码指针】的写入与 LVGL 任务互斥: UI 起来之后必须持 LVGL 锁 —— 但事件
  *     回调所在的任务不能被渲染阻塞, 所以只用"拿不到就等下一次"的不等待锁;
  *   - ui_ctl_* 控制 → 转发 audio_mixer / drv_display;
+ *   - 熄屏 / 亮屏(底部按键长按): 面板关显示 + 停 LVGL 节拍, 触摸不再响应;
  *   - 触摸轮询: 每 16ms 读一次 CST820, 喂给 LVGL 输入设备, 同时喂给页面层画跟随圆点。
  *
  * 快照单写者: 本文件。UI 任务只读轮询。
@@ -39,12 +40,18 @@
 #include "drv_board.h"
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
+#include "settings.h"
 #include "ui_port_esp.h"
 
 static const char *TAG = "uiport";
 
 static ui_model_t s_model;                 /* 单写者快照(本文件) */
 static volatile bool s_ui_ready;           /* LVGL 已启动: 之后写字符串要持锁 */
+static volatile bool s_screen_off;         /* 熄屏中: 不刷屏、不碰触摸 */
+
+#define SCREEN_ON_SETTLE_MS 50             /* 开显示之后等这么久再整屏重画(面板要一点时间才收像素) */
+
+static esp_err_t screen_apply(bool off);
 
 /* 配网页地址的二维码: 模块位图(1 位/模块), PSRAM 懒分配 */
 static uint8_t *s_qr_bits;
@@ -273,7 +280,7 @@ esp_err_t ui_port_init(void)
 {
     memset(&s_model, 0, sizeof(s_model));
     s_model.volume = audio_mixer_get_master_volume();
-    s_model.brightness = CONFIG_ESP_POD_LCD_BRIGHTNESS;
+    s_model.brightness = settings_brightness();
     s_model.battery_pct = 0xFF;
     s_model.net = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
     s_model.page = UI_PAGE_NET;
@@ -321,6 +328,58 @@ void ui_port_set_page(ui_page_t page)
 void ui_port_ui_ready(void)
 {
     s_ui_ready = true;
+    if (s_screen_off) screen_apply(true);      /* 屏幕还没起来时就请求过熄屏: 现在补上 */
+}
+
+/* ==================== 熄屏 / 亮屏 ====================
+ * 熄屏 = 面板关显示(28h)+ 停 LVGL 的节拍: 不再刷屏, 触摸轮询也不再跑(tp_read_cb 还挡一道)。
+ * 播放、网络、数据模型照常更新; 亮屏后整屏重画, 看到的就是最新的状态。
+ * 面板命令与 LVGL 刷屏共用总线, 所以要拿 LVGL 锁(调用方在板级监测任务上, 与 LVGL 任务同优先级, 等得到) */
+
+/* 调用方不持锁: 本函数自己拿锁。LVGL 没起来(无屏运行)时面板还没初始化, 返回错误 */
+static esp_err_t screen_apply(bool off)
+{
+    if (!lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+        ESP_LOGW(TAG, "screen %s: lvgl lock timeout", off ? "off" : "on");
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = drv_display_sleep(off);
+    if (err == ESP_OK && s_ui_ready) {
+        if (off) {
+            lvgl_port_stop();                 /* 已停时返回 INVALID_STATE(排障命令 disp 也会停它), 无妨 */
+        } else {
+            esp_err_t rerr = lvgl_port_resume();
+            if (rerr != ESP_OK && rerr != ESP_ERR_INVALID_STATE) err = rerr;
+        }
+    }
+    lvgl_port_unlock();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "screen %s: %s", off ? "off" : "on", esp_err_to_name(err));
+        return err;
+    }
+    if (!off) {
+        /* 开显示后面板要一点时间才收像素: 等一下再整屏重画, 并让页面马上读一遍数据模型 */
+        vTaskDelay(pdMS_TO_TICKS(SCREEN_ON_SETTLE_MS));
+        if (lvgl_port_lock(pdMS_TO_TICKS(1000))) {
+            lv_obj_invalidate(lv_screen_active());
+            app_ui_refresh();
+            lvgl_port_unlock();
+        }
+    }
+    ESP_LOGI(TAG, "screen %s", off ? "off" : "on");
+    return ESP_OK;
+}
+
+void ui_port_set_screen_off(bool off)
+{
+    if (off == s_screen_off) return;
+    s_screen_off = off;                       /* 先挡住触摸 */
+    if (screen_apply(off) != ESP_OK) s_screen_off = !off;   /* 没做成: 状态退回去 */
+}
+
+bool ui_port_screen_off(void)
+{
+    return s_screen_off;
 }
 
 /* ================= 触摸(LVGL pointer indev; 轮询读数) ================= */
@@ -360,6 +419,17 @@ esp_err_t ui_port_touch_inject(int x0, int y0, int x1, int y1, int dur_ms)
 static void tp_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
+    /* 熄屏: 不碰触摸芯片; 熄屏前按住的那一下也不许在亮屏后接着走。
+     * 调试注入(tap / drag)同理丢掉: 否则亮屏后第一拍会把它当成一次点按 */
+    if (s_screen_off) {
+        s_inject.on = false;
+        if (s_tp_down) {
+            s_tp_down = false;
+            app_ui_touch(false, s_last_x, s_last_y);
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
     if (s_inject.on) {
         int ms = (int)((esp_timer_get_time() - s_inject.t0_us) / 1000);
         if (ms >= s_inject.dur_ms) {
@@ -481,9 +551,25 @@ const ui_model_t *ui_model(void)
     return &s_model;
 }
 
+/* 调音量的唯一入口(按键 / 控制台 / 将来的音量条都走这里): 生效 + 记下来(延迟落盘)+ 让提示条弹出来。
+ * hint = 这次要不要弹音量提示(熄屏时不弹) */
+static void apply_volume(int percent, bool hint)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    audio_mixer_set_master_volume(percent);
+    settings_set_volume(percent);
+    if (hint) s_model.volume_seq++;
+}
+
 void ui_ctl_set_volume(int percent)
 {
-    audio_mixer_set_master_volume(percent);
+    apply_volume(percent, true);
+}
+
+void ui_ctl_volume_step(int delta)
+{
+    apply_volume(audio_mixer_get_master_volume() + delta, !s_screen_off);
 }
 
 /* 亮度: 面板命令与 LVGL 刷屏共用 SPI 总线, 必须持 LVGL 锁(esp_lvgl_port 的锁是递归
@@ -493,9 +579,14 @@ void ui_ctl_set_brightness(int percent)
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     if (lvgl_port_lock(pdMS_TO_TICKS(500))) {
-        drv_display_set_brightness(percent);
+        esp_err_t err = drv_display_set_brightness(percent);
         lvgl_port_unlock();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "brightness: %s", esp_err_to_name(err));
+            return;
+        }
         s_model.brightness = percent;
+        settings_set_brightness(percent);
     } else {
         ESP_LOGW(TAG, "brightness: lvgl lock timeout");
     }

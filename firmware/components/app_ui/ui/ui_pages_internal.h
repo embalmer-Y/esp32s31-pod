@@ -62,6 +62,15 @@ void ui_util_set_hidden_if_changed(lv_obj_t *o, bool *cache, bool hidden);
 lv_obj_t *ui_util_button(lv_obj_t *parent, const char *text, int32_t w, int32_t h,
                          lv_event_cb_t clicked, void *user_data);
 
+/* ---- 限时提示(DESIGN.md §3.3): 全机同一时刻只有一条, 显示 2 秒后消失; 后到的顶掉先到的、重新计时 ----
+ * 两种内容共用同一个胶囊(挂在屏幕对象下、不属于任何页面: 哪个页面在前台都看得到, 切页带不走):
+ * 一句文字(播放器的提示: "已跳过"…)/ 音量(按音量键)。文字没变、或音量提示还亮着时只是重新计时, 不重画。
+ * 空串 = 收起 */
+void ui_hint_text(const char *text);
+void ui_hint_volume(int percent);
+/* 管消失; 管理器每拍调一次(页面不用管) */
+void ui_hint_poll(void);
+
 #ifdef __cplusplus
 }
 #endif
