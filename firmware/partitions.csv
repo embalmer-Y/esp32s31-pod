@@ -1,11 +1,14 @@
 # esp-pod 分区表(16MB Flash, ESP32-S31 Pod; 表在 0x8000, bootloader 在 0x2000)
 # - nvs: WiFi 凭据(WiFi 驱动自管)、网易云登录 cookie 的加密容器(credstore)、
 #   设备主密钥(trust)、音量/亮度/播放进度。给 32KB(默认 24KB)留余量
-# - factory: 首版不做 OTA(DESIGN.md §1.2), 单 app 分区; 全 GB2312 18px 字库约 2.1MB
-#   rodata + LVGL + WiFi + TLS, 6MB 足够长期使用
-# - factory 之后的空间暂不分配: 以后要加 OTA/缓存分区, 在表末尾追加即可,
-#   不影响前面各分区的偏移
+# - factory: 首版不做 OTA(DESIGN.md §1.2), 单 app 分区。
+#   2026-11-30 从 6MB 扩到 12MB: 字库换成"4 位/像素 + 扩展字符集"(汉字全集 27,494 个 + 谚文 +
+#   拉丁扩展 + 标点, 位图约 6.2MB, 整份字库约 6.9MB, 全在 flash 里不占 RAM; 见 docs/字库调研.md),
+#   镜像约 8.8MB, 12MB 分区还余约 3MB。改的是大小不是偏移, 前面的分区不受影响
+# - factory 之后的空间暂不分配(还剩约 3.9MB): 以后要加 OTA/缓存分区, 在表末尾追加即可,
+#   不影响前面各分区的偏移。注意: 镜像已经比 6MB 大很多, 将来做 OTA 要重新规划分区
+#   (把字库单独放一个分区, app 分区就只剩 2 ~ 3MB, 两个 app 分区才放得下) —— 记在留账里
 # Name,     Type, SubType, Offset,   Size,      Flags
 nvs,       data, nvs,     0x9000,   0x8000,
 phy_init,  data, phy,     0x11000,  0x1000,
-factory,   app,  factory, 0x20000,  0x600000,
+factory,   app,  factory, 0x20000,  0xC00000,
