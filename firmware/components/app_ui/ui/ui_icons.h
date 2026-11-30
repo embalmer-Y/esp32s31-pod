@@ -16,8 +16,13 @@ extern "C" {
 typedef enum {
     UI_ICON_PLAY = 0,       /* 实心三角 */
     UI_ICON_PAUSE,          /* 两根竖条 */
-    UI_ICON_NEXT,           /* 小三角 + 竖条 */
+    UI_ICON_NEXT,           /* 小三角 + 右竖条 */
     UI_ICON_BARS,           /* 三根高矮不一的竖条(正在播放) */
+    UI_ICON_PREV,           /* 左竖条 + 左指小三角(NEXT 水平镜像) */
+    UI_ICON_HEART,          /* 极简实心心形(我喜欢的音乐) */
+    UI_ICON_CALENDAR,       /* 圆角方框 + 顶双耳 + 中心圆点(每日推荐) */
+    UI_ICON_TREND,          /* 三根递增竖条(热门歌曲) */
+    UI_ICON_CHEVRON_R,      /* 右折箭头 ›(卡片与底栏入口) */
 } ui_icon_t;
 
 /* 把图标画进 buf(RGB565, size×size, 行优先)。图标用前景色 fg, 其余是背景色 bg。

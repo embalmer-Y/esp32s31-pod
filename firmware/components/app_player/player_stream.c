@@ -255,7 +255,7 @@ void prefetch_drop(void)
 /* 取地址的结果到了: 播不了就置灰、提示, 再往后找一首 */
 void prefetch_not_playable(const ncm_song_url_t *u)
 {
-    app_ncm_lib_mark_unplayable((size_t)s_pf.seg.index);
+    lib_mark_unplayable((size_t)s_pf.seg.index);
     s_pf.skips++;
     ESP_LOGW(TAG, "prefetch: #%" PRId32 " not playable: code %d, type %s", s_pf.seg.index, u->code, u->type);
     publish((cube_player_state_t)s_snap.state, CUBE_PLAYER_TOAST_SKIP);
@@ -263,8 +263,8 @@ void prefetch_not_playable(const ncm_song_url_t *u)
     int32_t next = s_pf.seg.index;
     bool more = player_prefetch_next(&next, s_cur.index, lib_count(), s_pf.skips);
     /* 歌单还在载入、往下找要绕回开头: 开头和当前这首之间可能还有没到的歌, 等放完了按原来的路走 */
-    if (more && next < s_cur.index && app_ncm_lib_state() == CUBE_LIB_LOADING) more = false;
-    const ncm_song_info_t *info = more ? app_ncm_lib_song((size_t)next) : NULL;
+    if (more && next < s_cur.index && lib_state() == CUBE_LIB_LOADING) more = false;
+    const ncm_song_info_t *info = more ? lib_song((size_t)next) : NULL;
     if (info == NULL) {
         ESP_LOGW(TAG, "prefetch: 往后找不到能播的, 停手");
         prefetch_drop();
@@ -284,8 +284,8 @@ void prefetch_not_playable(const ncm_song_url_t *u)
 void prefetch_begin(void)
 {
     int32_t next = player_next_index(s_cur.index, lib_count());
-    if (next < 0 || (next < s_cur.index && app_ncm_lib_state() == CUBE_LIB_LOADING)) return;
-    const ncm_song_info_t *info = app_ncm_lib_song((size_t)next);
+    if (next < 0 || (next < s_cur.index && lib_state() == CUBE_LIB_LOADING)) return;
+    const ncm_song_info_t *info = lib_song((size_t)next);
     if (info == NULL) return;
     uint64_t song_id = info->id;
     uint32_t duration_ms = info->duration_ms;
@@ -402,7 +402,7 @@ void adopt_prefetch(void)
     s_st.t_first_byte = now_us();
     player_fade_in(&s_fade, 0, PL_FADEIN_FRAMES);          /* 接上的这首出声: 同样淡入 */
 
-    const ncm_song_info_t *info = app_ncm_lib_song((size_t)s_cur.index);
+    const ncm_song_info_t *info = lib_song((size_t)s_cur.index);
     {
         /* 环里已有的够放多久: 按字节比例折算 */
         int64_t sec = (s_cur.url.size > 0 && s_cur.duration_ms > 0)

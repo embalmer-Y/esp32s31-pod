@@ -39,12 +39,14 @@ static void log_shape_lines(const char *shape)
 
 /* 每个接口上次成功的发法: 起初照 api-enhanced 的口径, 看不懂回应就换另一种, 之后直接用成功的那个
  * (下标是 ncm_api_kind_t)。只有栈不碰闪存的任务会调到这里, 不写 NVS */
-static ncm_transport_t s_tr[5] = {
+static ncm_transport_t s_tr[] = {
     NCM_T_WEAPI,     /* user/playlist:            api-enhanced 用 weapi */
     NCM_T_PLAIN,     /* v6/playlist/detail:       默认(明文) */
     NCM_T_WEAPI,     /* v3/song/detail:           api-enhanced 用 weapi */
     NCM_T_PLAIN,     /* song/enhance/player/url:  默认(明文) */
     NCM_T_PLAIN,     /* song/like/get:            默认(明文) */
+    NCM_T_WEAPI,     /* v3/discovery/recommend/songs: api-enhanced 用 weapi */
+    NCM_T_WEAPI,     /* song/lyric:               api-enhanced 没指定(默认 weapi) */
 };
 
 ncm_transport_t ncm_api_transport(ncm_api_kind_t kind)
@@ -127,6 +129,11 @@ static int parse_songs(const char *json, void *ctx)
 {
     ctx_songs_t *c = ctx;
     return ncm_resp_songs_detail(json, c->out, c->max, c->count, c->skipped);
+}
+static int parse_daily(const char *json, void *ctx)
+{
+    ctx_songs_t *c = ctx;
+    return ncm_resp_daily_songs(json, c->out, c->max, c->count, c->skipped);
 }
 
 typedef struct { ncm_song_url_t *out; } ctx_url_t;
@@ -257,4 +264,38 @@ esp_err_t ncm_api_song_url(uint64_t song_id, const char *cookie, ncm_song_url_t 
     ctx_url_t ctx = { out };
     return ncm_call(NCM_PATH_SONGURL, NCM_PATH_SONGURL_W, form, body, NCM_API_URL, cookie,
                    NCM_LIB_RESP_MAX, parse_url, &ctx);
+}
+
+/* ==================== 2026-11-30 界面重新设计新增 ==================== */
+
+esp_err_t ncm_api_daily_songs(const char *cookie, ncm_song_info_t *out, size_t max,
+                              size_t *count, size_t *skipped)
+{
+    if (cookie == NULL || out == NULL || count == NULL) return ESP_ERR_INVALID_ARG;
+    ctx_songs_t ctx = { out, max, count, skipped };
+    /* 口径照 api-enhanced 的 recommend_songs: 只有一个可省的 afresh 参数。板上实测 weapi 发法一次通 */
+    return ncm_call(NCM_PATH_RECOMMEND, NCM_PATH_RECOMMEND_W, "", "{\"csrf_token\":\"\"}", NCM_API_RECOMMEND,
+                    cookie, NCM_LIB_RESP_MAX, parse_daily, &ctx);
+}
+
+typedef struct { ncm_lyric_resp_t *out; } ctx_lyric_t;
+static int parse_lyric(const char *json, void *ctx)
+{
+    return ncm_resp_lyric(json, ((ctx_lyric_t *)ctx)->out);
+}
+
+esp_err_t ncm_api_lyric(uint64_t song_id, const char *cookie, ncm_lyric_resp_t *out)
+{
+    if (cookie == NULL || out == NULL || song_id == 0) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    char form[96], body[160];
+    snprintf(form, sizeof(form), "id=%llu&lv=-1&kv=-1&tv=-1", (unsigned long long)song_id);
+    snprintf(body, sizeof(body),
+             "{\"id\":%llu,\"lv\":-1,\"kv\":-1,\"tv\":-1,\"_nmclfl\":1,\"csrf_token\":\"\"}",
+             (unsigned long long)song_id);
+    ctx_lyric_t ctx = { out };
+    esp_err_t err = ncm_call(NCM_PATH_LYRIC, NCM_PATH_LYRIC_W, form, body, NCM_API_LYRIC, cookie,
+                             NCM_LYRIC_RESP_MAX, parse_lyric, &ctx);
+    if (err != ESP_OK) ncm_lyric_resp_free(out);      /* 换发法重试的那一次会覆盖, 别漏 */
+    return err;
 }

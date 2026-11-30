@@ -1,12 +1,19 @@
 /*
- * ui_pages.c —— 页面管理器 + 各页共用的小工具(接口见 ui_pages_internal.h)
+ * ui_pages.c —— 页面管理器 + 三级业务导航栈 + 左滑返回手势 + 共用小工具
  *
- * M0 时这里直接画触摸测试页; M1 起有多个页面(DESIGN.md §2: 配网页 → 登录页 → 主页),
- * 改成管理器: 开机把所有页面都建好, 在 LVGL 定时器里轮询 ui_model().page 决定显示哪个。
- * M2 加入登录页, 以及两个页面都要用的胶囊按钮; 画二维码挪到 ui_qr_draw.c(便于宿主测试)。
- * M3 加入主页(歌单列表 + 迷你播放条, ui_page_home.c)。
- * 2026-11-29 加入限时提示(文字 / 音量共用一个胶囊, 不属于任何页面): 原来提示条是主页自己的控件,
- * 按键调音量要弹音量提示, 两种提示是同一类事(显示 2 秒后消失), 合成一套。
+ * 系统级流程由设备后端(ui_model()->page)决定:
+ *   配网页 / 联网状态页 / 登录页 / 触摸测试页(保持原有深色风格不改) / 主页(UI_PAGE_HOME)。
+ * 登录后进入 UI_PAGE_HOME 时, 本文件在内部维护三级业务导航栈(设计稿 §1):
+ *   UI_SUB_HOME(推荐页) → UI_SUB_LIST(播放列表页, 三源共用模板) → UI_SUB_PLAYER(单曲播放页)。
+ *
+ * 手势接入: 每一拍的触摸经 ui_pages_touch() 喂给手势判定(真实手指和控制台 tap/drag 注入走的是同一个入口 ——
+ * 注入在 main/ui_port_touch.c 里也调 app_ui_touch)。没有挂 LVGL 输入设备的事件: 2026-11-30 上板验出, LVGL 9.6 给
+ * 输入设备自己只发 按下 / 松开 / 点击, **不发"按住移动"**(lv_indev.c 的 send_event), 手势拿不到中间点、永远锁不了方向。
+ *
+ * 限时提示(ui_hint): 全机共用、同一时刻只有一条, 统一在本管理器里轮询 volume_seq 与 toast_seq。
+ *   - 文字提示(播放器的"已跳过"等): 横向胶囊 (80, 276, 300×44), 在列表底栏分隔线上方 6px;
+ *   - 音量提示(用户 2026-11-30 定"换到右侧"): 贴着屏幕右缘的竖条 (386, 135, 48×190) —— 上面"音量"和百分比,
+ *     下面是从下往上充的竖条。右缘只有约 70 像素宽, 横向的条放不下; 竖条不压住主页的卡片和列表页的行。
  */
 #include "ui_pages.h"
 
@@ -14,24 +21,56 @@
 #include <string.h>
 #include "lvgl.h"
 #include "ui_font_cjk.h"
+#include "ui_gesture.h"
 #include "ui_model.h"
 #include "ui_pages_internal.h"
 
 #define UI_POLL_MS 200            /* 轮询数据模型的周期 */
 
+static const ui_sub_ops_t *const SUB_PAGES[UI_SUB_COUNT] = {
+    &ui_sub_home,
+    &ui_sub_list,
+    &ui_sub_player,
+};
+
+static lv_obj_t     *s_sub_root[UI_SUB_COUNT];
+static ui_sub_page_t s_sub = UI_SUB_HOME;
+static ui_source_t   s_viewed_src = UI_SRC_LIKED;
+static ui_gesture_t  s_gest;
+
+static void home_create(lv_obj_t *root, int w, int h);
+static void home_refresh(void);
+
+static const ui_page_ops_t s_home_container = {
+    .create = home_create,
+    .refresh = home_refresh,
+    .touch = NULL,
+};
+
 enum { UI_PAGE_COUNT = 5 };
 static const ui_page_ops_t *const PAGES[UI_PAGE_COUNT] = {
-    &ui_page_touch_test, &ui_page_prov, &ui_page_net, &ui_page_login, &ui_page_home,
+    &ui_page_touch_test, &ui_page_prov, &ui_page_net, &ui_page_login, &s_home_container,
 };
 static lv_obj_t *s_root[UI_PAGE_COUNT];
 static ui_page_t s_shown;
-static uint32_t c_vol_seq;       /* 上次看到的 volume_seq(音量提示) */
+static uint32_t  c_vol_seq;       /* 上次看到的 volume_seq(音量提示) */
+static uint32_t  c_toast_seq;     /* 上次看到的 toast_seq(播放器提示) */
 
 /* ==================== 共用工具 ==================== */
+
 void ui_util_set_inert(lv_obj_t *o)
 {
     lv_obj_set_clickable(o, false);
     lv_obj_set_scrollable(o, false);
+}
+
+void ui_util_plain_obj(lv_obj_t *o)
+{
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_shadow_width(o, 0, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_set_style_radius(o, 0, 0);
 }
 
 lv_obj_t *ui_util_label(lv_obj_t *parent, uint32_t color, const char *text)
@@ -85,30 +124,79 @@ lv_obj_t *ui_util_button(lv_obj_t *parent, const char *text, int32_t w, int32_t 
     return btn;
 }
 
-/* ==================== 限时提示(接口说明见 ui_pages_internal.h) ==================== */
-#define HINT_W      320
+uint16_t ui_util_rgb565(uint32_t hex)
+{
+    return lv_color_to_u16(lv_color_hex(hex));
+}
+
+void ui_util_icon_redraw(lv_obj_t *canvas, int px, ui_icon_t icon, uint32_t fg, uint32_t bg)
+{
+    if (canvas == NULL) return;
+    void *buf = lv_obj_get_user_data(canvas);
+    if (buf == NULL) return;
+    ui_icon_draw((uint16_t *)buf, px, icon, ui_util_rgb565(fg), ui_util_rgb565(bg));
+    lv_obj_invalidate(canvas);
+}
+
+lv_obj_t *ui_util_icon_create(lv_obj_t *parent, int px, int x, int y,
+                              ui_icon_t icon, uint32_t fg, uint32_t bg)
+{
+    lv_obj_t *c = lv_canvas_create(parent);
+    ui_util_set_inert(c);
+    lv_obj_set_size(c, px, px);
+    lv_obj_set_pos(c, x, y);
+    lv_obj_set_style_border_width(c, 0, 0);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_radius(c, 0, 0);
+    void *buf = lv_malloc((size_t)px * (size_t)px * sizeof(uint16_t));
+    if (buf != NULL) {
+        lv_canvas_set_buffer(c, buf, px, px, LV_COLOR_FORMAT_RGB565);
+        lv_obj_set_user_data(c, buf);
+        ui_util_icon_redraw(c, px, icon, fg, bg);
+    }
+    return c;
+}
+
+const char *ui_source_title(ui_source_t src)
+{
+    switch (src) {
+    case UI_SRC_DAILY: return "每日推荐";
+    case UI_SRC_HOT:   return UI_CFG_HOT_TITLE;
+    case UI_SRC_LIKED: return "我喜欢的音乐";
+    default:           return "播放列表";
+    }
+}
+
+/* ==================== 限时提示(位置调至 y=276, 避免遮挡底栏) ==================== */
+#define HINT_W      300
 #define HINT_H      44
-#define HINT_X      70
-#define HINT_Y      314             /* 迷你播放条上方(圆屏顶部的尖角放不下这么宽的条) */
+#define HINT_X      80
+#define HINT_Y      276             /* 文字提示: 距底栏分隔线(y=326)上方 6px; 角点距圆心 174.9 <= 218 */
 #define HINT_MS     2000
 #define HINT_PAD    18              /* 胶囊内左右留白 */
-#define HINT_BAR_X  80              /* 音量条: "音量"两个字之后 */
-#define HINT_BAR_W  140
-#define HINT_BAR_H  8
-#define HINT_PCT_W  72              /* 百分比那一栏的宽度(靠右对齐) */
 
-static lv_obj_t *s_hint;
-static lv_obj_t *s_hint_label;      /* 文字提示的正文 / 音量提示的百分比 */
-static lv_obj_t *s_hint_title;      /* "音量" */
-static lv_obj_t *s_hint_track;      /* 音量条的底 */
-static lv_obj_t *s_hint_fill;       /* 音量条的填充(宽度 = 百分比) */
+/* 音量提示(竖条, 贴右缘): 圆心 (230,230)、安全半径 218 —— 条的四个角都在安全圆里(最远的角 (434,135) 距圆心 217.6) */
+#define VOL_X       386
+#define VOL_Y       135
+#define VOL_W       48
+#define VOL_H       190
+#define VOL_BAR_W   12
+#define VOL_BAR_H   124
+#define VOL_BAR_Y   60              /* 轨道在条里的位置(下面留着 6px) */
+#define VOL_TEXT_H  27              /* "音量" / 百分比两行(18px 字库的行高) */
+
+static lv_obj_t *s_hint;            /* 文字提示的横向胶囊 */
+static lv_obj_t *s_hint_label;      /* 文字提示的正文 */
 static bool      s_hint_on;
-static bool      s_hint_vol;        /* 现在显示的是不是音量提示 */
-static int32_t   s_hint_at;         /* 开始显示的时刻(lv_tick) */
-static int       c_hint_pct = -1;
+static uint32_t  s_hint_at;         /* 开始显示的时刻(lv_tick) */
 static char      c_hint_text[64];
 
-/* 一个没边框、没内边距、不参与点击的纯色块 */
+static lv_obj_t *s_vol;             /* 音量提示的竖条 */
+static lv_obj_t *s_vol_pct;         /* 百分比 */
+static lv_obj_t *s_vol_track;       /* 竖条的底 */
+static lv_obj_t *s_vol_fill;        /* 竖条的填充(高度 = 百分比) */
+static int       c_vol_pct = -1;
+
 static lv_obj_t *hint_box(lv_obj_t *parent, int w, int h, uint32_t color)
 {
     lv_obj_t *o = lv_obj_create(parent);
@@ -124,97 +212,232 @@ static lv_obj_t *hint_box(lv_obj_t *parent, int w, int h, uint32_t color)
     return o;
 }
 
-/* 挂在屏幕对象下、建在所有页面之后: 不属于任何页面(切页带不走), 排在最上层, 又能继承屏幕上的中文字体。
- * (2026-11-29 板上抓到: 第一版挂在 lv_layer_top 上 —— 那不是屏幕对象的子树, 标签继承不到中文字体,
- * 截屏命令也截不到它) */
 static void hint_create(lv_obj_t *parent)
 {
     s_hint = hint_box(parent, HINT_W, HINT_H, 0x333333);
     lv_obj_set_pos(s_hint, HINT_X, HINT_Y);
-
-    /* 音量提示的三样: 标题、条、填充 */
-    s_hint_title = ui_util_label(s_hint, UI_C_TEXT, "音量");
-    lv_obj_align(s_hint_title, LV_ALIGN_LEFT_MID, HINT_PAD, 0);
-    s_hint_track = hint_box(s_hint, HINT_BAR_W, HINT_BAR_H, UI_C_TEXT3);
-    lv_obj_align(s_hint_track, LV_ALIGN_LEFT_MID, HINT_BAR_X, 0);
-    s_hint_fill = hint_box(s_hint_track, HINT_BAR_W, HINT_BAR_H, UI_C_PRIMARY);
-    lv_obj_align(s_hint_fill, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_set_hidden(s_hint_track, true);
-
-    /* 正文: 先按文字提示摆(居中占满); 显示音量时改成靠右只放百分比 */
     s_hint_label = ui_util_label(s_hint, UI_C_TEXT, "");
     lv_obj_center(s_hint_label);
     lv_obj_set_width(s_hint_label, HINT_W - 2 * HINT_PAD);
     lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_hidden(s_hint, true);
+
+    /* 音量提示: 右缘的竖条(挂在同一个屏幕对象下, 哪个页面在前台都看得到) */
+    s_vol = hint_box(parent, VOL_W, VOL_H, 0x333333);
+    lv_obj_set_pos(s_vol, VOL_X, VOL_Y);
+    lv_obj_t *title = ui_util_label(s_vol, UI_C_TEXT, "音量");
+    lv_obj_set_pos(title, 0, 6);
+    lv_obj_set_size(title, VOL_W, VOL_TEXT_H);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+    s_vol_pct = ui_util_label(s_vol, UI_C_TEXT, "");
+    lv_obj_set_pos(s_vol_pct, 0, 6 + VOL_TEXT_H);
+    lv_obj_set_size(s_vol_pct, VOL_W, VOL_TEXT_H);
+    lv_obj_set_style_text_align(s_vol_pct, LV_TEXT_ALIGN_CENTER, 0);
+    s_vol_track = hint_box(s_vol, VOL_BAR_W, VOL_BAR_H, UI_C_TEXT3);
+    lv_obj_set_pos(s_vol_track, (VOL_W - VOL_BAR_W) / 2, VOL_BAR_Y);
+    s_vol_fill = hint_box(s_vol_track, VOL_BAR_W, VOL_BAR_H, UI_C_PRIMARY);
+    lv_obj_align(s_vol_fill, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_hidden(s_vol, true);
 }
 
-/* 显示并开始计时。vol = 这是一条音量提示。同一种提示已经在显示: 只重新计时 */
-static void hint_show(bool vol)
+/* 同一时刻只显示一条: 来了文字提示就收起音量条, 来了音量提示就收起文字条。后到的顶掉先到的、重新计时 */
+static void hint_hide_all(void)
 {
-    s_hint_at = lv_tick_get();
-    if (s_hint_on && s_hint_vol == vol) return;
-    s_hint_on = true;
-    s_hint_vol = vol;
-    lv_obj_set_hidden(s_hint_title, !vol);
-    lv_obj_set_hidden(s_hint_track, !vol);
-    if (vol) {
-        lv_obj_set_width(s_hint_label, HINT_PCT_W);
-        lv_obj_align(s_hint_label, LV_ALIGN_RIGHT_MID, -HINT_PAD, 0);
-        lv_obj_set_style_text_align(s_hint_label, LV_TEXT_ALIGN_RIGHT, 0);
-        lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_MODE_CLIP);
-    } else {
-        lv_obj_set_width(s_hint_label, HINT_W - 2 * HINT_PAD);
-        lv_obj_center(s_hint_label);
-        lv_obj_set_style_text_align(s_hint_label, LV_TEXT_ALIGN_CENTER, 0);
-        lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_MODE_DOTS);
-    }
-    lv_obj_set_hidden(s_hint, false);
+    s_hint_on = false;
+    lv_obj_set_hidden(s_hint, true);
+    lv_obj_set_hidden(s_vol, true);
 }
 
 void ui_hint_text(const char *text)
 {
     if (text == NULL) text = "";
-    if (text[0] == 0) {                         /* 收起 */
-        s_hint_on = false;
-        lv_obj_set_hidden(s_hint, true);
+    if (text[0] == 0) {
+        hint_hide_all();
         return;
     }
     (void)ui_util_set_text_if_changed(s_hint_label, c_hint_text, sizeof(c_hint_text), text);
-    hint_show(false);
+    lv_obj_set_hidden(s_vol, true);
+    s_hint_on = true;
+    s_hint_at = lv_tick_get();
+    lv_obj_set_hidden(s_hint, false);
 }
 
 void ui_hint_volume(int percent)
 {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    if (!s_hint_on || !s_hint_vol || percent != c_hint_pct) {
-        c_hint_pct = percent;
+    if (percent != c_vol_pct) {
+        c_vol_pct = percent;
         char buf[8];
         snprintf(buf, sizeof(buf), "%d%%", percent);
-        lv_label_set_text(s_hint_label, buf);
-        lv_obj_set_width(s_hint_fill, (int32_t)HINT_BAR_W * percent / 100);
-        lv_obj_set_hidden(s_hint_fill, percent <= 0);
+        lv_label_set_text(s_vol_pct, buf);
+        lv_obj_set_height(s_vol_fill, (int32_t)VOL_BAR_H * percent / 100);
+        lv_obj_set_hidden(s_vol_fill, percent <= 0);
     }
-    hint_show(true);
+    lv_obj_set_hidden(s_hint, true);
+    s_hint_on = true;
+    s_hint_at = lv_tick_get();
+    lv_obj_set_hidden(s_vol, false);
 }
 
 void ui_hint_poll(void)
 {
-    if (s_hint_on && lv_tick_elaps(s_hint_at) > HINT_MS) {
-        s_hint_on = false;
-        lv_obj_set_hidden(s_hint, true);
+    if (s_hint_on && lv_tick_elaps(s_hint_at) > HINT_MS) hint_hide_all();
+}
+
+static const char *toast_text(ui_toast_t t)
+{
+    switch (t) {
+    /* 中文句子用全角标点: 这个字库里半角逗号渲染偏小 */
+    case UI_TOAST_SKIP:     return "该歌曲暂时无法播放，已跳过";
+    case UI_TOAST_NET:      return "网络出错，播放已停止";
+    case UI_TOAST_ALL_SKIP: return "连着太多首都无法播放，已停止";
+    case UI_TOAST_TRIAL:    return "这首歌只能试听片段";
+    default:                return "";
     }
 }
 
-/* ==================== 管理器 ==================== */
+/* ==================== 登录后三级业务导航栈 ==================== */
+
+static void switch_sub(ui_sub_page_t next)
+{
+    if ((unsigned)next >= UI_SUB_COUNT) return;
+    if (next != s_sub) {
+        if ((unsigned)s_sub < UI_SUB_COUNT && SUB_PAGES[s_sub]->on_leave != NULL) {
+            SUB_PAGES[s_sub]->on_leave();
+        }
+        for (int i = 0; i < UI_SUB_COUNT; i++) {
+            lv_obj_set_hidden(s_sub_root[i], i != (int)next);
+        }
+        s_sub = next;
+        if (SUB_PAGES[s_sub]->on_enter != NULL) {
+            SUB_PAGES[s_sub]->on_enter();
+        }
+    }
+    if (s_shown == UI_PAGE_HOME && SUB_PAGES[s_sub]->refresh != NULL) {
+        SUB_PAGES[s_sub]->refresh();
+    }
+}
+
+void ui_nav_open_list(ui_source_t src)
+{
+    if ((unsigned)src >= UI_SRC_COUNT) return;
+    bool src_changed = (s_viewed_src != src);
+    s_viewed_src = src;
+    ui_ctl_load_source(src);
+    if (s_sub == UI_SUB_LIST && src_changed) {
+        if (SUB_PAGES[UI_SUB_LIST]->on_leave != NULL) SUB_PAGES[UI_SUB_LIST]->on_leave();
+        if (SUB_PAGES[UI_SUB_LIST]->on_enter != NULL) SUB_PAGES[UI_SUB_LIST]->on_enter();
+        if (SUB_PAGES[UI_SUB_LIST]->refresh != NULL) SUB_PAGES[UI_SUB_LIST]->refresh();
+        return;
+    }
+    switch_sub(UI_SUB_LIST);
+}
+
+void ui_nav_open_player(void)
+{
+    switch_sub(UI_SUB_PLAYER);
+}
+
+void ui_nav_back(void)
+{
+    if (s_sub == UI_SUB_PLAYER) {
+        switch_sub(UI_SUB_LIST);
+    } else if (s_sub == UI_SUB_LIST) {
+        switch_sub(UI_SUB_HOME);
+    }
+}
+
+ui_source_t ui_nav_source(void)
+{
+    return s_viewed_src;
+}
+
+ui_sub_page_t ui_nav_current(void)
+{
+    return s_sub;
+}
+
+bool ui_nav_suppress_click(void)
+{
+    return ui_gesture_should_suppress_click(&s_gest);
+}
+
+static void home_create(lv_obj_t *root, int w, int h)
+{
+    /* 业务页统一使用 AMOLED 近纯黑底, 不改动配网 / 联网 / 登录页的原有背景色 */
+    lv_obj_set_style_bg_color(root, lv_color_hex(UI_MC_BG), 0);
+    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
+
+    for (int i = 0; i < UI_SUB_COUNT; i++) {
+        lv_obj_t *sr = lv_obj_create(root);
+        ui_util_set_inert(sr);
+        ui_util_plain_obj(sr);
+        lv_obj_set_size(sr, w, h);
+        lv_obj_set_pos(sr, 0, 0);
+        lv_obj_set_scrollbar_mode(sr, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_hidden(sr, i != (int)UI_SUB_HOME);
+        s_sub_root[i] = sr;
+        SUB_PAGES[i]->create(sr, w, h);
+    }
+    s_sub = UI_SUB_HOME;
+}
+
+static void home_refresh(void)
+{
+    if ((unsigned)s_sub < UI_SUB_COUNT && SUB_PAGES[s_sub]->refresh != NULL) {
+        SUB_PAGES[s_sub]->refresh();
+    }
+}
+
+/* ==================== 左滑返回手势接入 ==================== */
+
+static void handle_gesture(bool pressed, int x, int y)
+{
+    bool can_back = (s_shown == UI_PAGE_HOME &&
+                     (s_sub == UI_SUB_LIST || s_sub == UI_SUB_PLAYER));
+    if (!can_back) {
+        if (pressed && s_gest.suppress_click) {
+            ui_gesture_reset(&s_gest);
+        }
+        return;
+    }
+    ui_gest_event_t ev = ui_gesture_feed(&s_gest, pressed, x, y, lv_tick_get());
+    if (ev == UI_GEST_EVENT_BACK) {
+        ui_nav_back();
+    }
+}
+
+/* ==================== 系统级页面管理器 ==================== */
+
 static void show(ui_page_t page)
 {
     if ((unsigned)page >= UI_PAGE_COUNT) return;
+    /* 切离 HOME 时通知当前子页离场(如停动画定时器)并复位手势 */
+    if (s_shown == UI_PAGE_HOME && page != UI_PAGE_HOME) {
+        if ((unsigned)s_sub < UI_SUB_COUNT && SUB_PAGES[s_sub]->on_leave != NULL) {
+            SUB_PAGES[s_sub]->on_leave();
+        }
+        ui_gesture_reset(&s_gest);
+    }
     for (int i = 0; i < UI_PAGE_COUNT; i++) {
         lv_obj_set_hidden(s_root[i], i != (int)page);
     }
+    ui_page_t prev = s_shown;
     s_shown = page;
+    /* 重新进入 HOME 时落回推荐页, 保证登录/切页回来状态可预期 */
+    if (page == UI_PAGE_HOME && prev != UI_PAGE_HOME) {
+        ui_gesture_reset(&s_gest);
+        if (s_sub != UI_SUB_HOME) {
+            for (int i = 0; i < UI_SUB_COUNT; i++) {
+                lv_obj_set_hidden(s_sub_root[i], i != (int)UI_SUB_HOME);
+            }
+            s_sub = UI_SUB_HOME;
+        }
+        if (SUB_PAGES[UI_SUB_HOME]->on_enter != NULL) {
+            SUB_PAGES[UI_SUB_HOME]->on_enter();
+        }
+    }
 }
 
 static void poll_cb(lv_timer_t *t)
@@ -224,17 +447,24 @@ static void poll_cb(lv_timer_t *t)
     ui_page_t want = m->page;
     if (want != s_shown) show(want);
     if ((unsigned)s_shown < UI_PAGE_COUNT) PAGES[s_shown]->refresh();
-    /* 音量提示与页面无关(哪个页面在前台都可能按音量键), 所以在管理器里看 */
+
+    /* 音量提示与播放器 toast 均全机共用, 在管理器里统一看序号 */
     if (m->hint.volume_seq != c_vol_seq) {
         c_vol_seq = m->hint.volume_seq;
         ui_hint_volume(m->sys.volume);
+    }
+    if (m->hint.toast_seq != c_toast_seq) {
+        c_toast_seq = m->hint.toast_seq;
+        ui_hint_text(toast_text(m->hint.toast));
     }
     ui_hint_poll();
 }
 
 void ui_pages_create(int h_res, int v_res)
 {
-    (void)h_res; (void)v_res;     /* 页面按 460×460 固定布局(本产品只有这一块屏) */
+    (void)h_res; (void)v_res;     /* 页面按 460×460 固定布局 */
+    ui_gesture_init(&s_gest, NULL);
+
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, lv_color_hex(UI_C_BG), 0);
     lv_obj_set_style_text_font(scr, &ui_font_cjk18, 0);
@@ -261,11 +491,10 @@ void ui_pages_create(int h_res, int v_res)
 
 void ui_pages_touch(bool pressed, int x, int y)
 {
-    /* 转给前台的页面(否则后台的触摸测试页会自己画红点); 哪个页面关心触摸由它自己的 touch 决定 ——
-     * 现在只有触摸测试页实现了 touch, 别的页面跟着 LVGL 的输入设备走, 不需要这一份 */
     if ((unsigned)s_shown < UI_PAGE_COUNT && PAGES[s_shown]->touch != NULL) {
         PAGES[s_shown]->touch(pressed, x, y);
     }
+    handle_gesture(pressed, x, y);       /* 先于 LVGL 处理这一拍: 锁定了横向就抑制随后的点击 */
 }
 
 void ui_pages_refresh(void)

@@ -72,10 +72,10 @@ extern "C" {
 
 
 /* ---- 命令 ---- */
-/* ---- 命令 ---- */
 enum { PL_CMD_PLAY = 1, PL_CMD_TOGGLE, PL_CMD_NEXT, PL_CMD_PREV, PL_CMD_STOP };
 typedef struct {
     uint8_t  cmd;
+    uint8_t  src;            /* PL_CMD_PLAY: 在哪个歌单源里(ncm_source_t); 别的命令不看 */
     int32_t  index;
 } pl_qmsg_t;
 
@@ -190,7 +190,14 @@ uint32_t position_ms(void);
 size_t pcm_free(void);
 void set_cum_frames(uint64_t v);
 int64_t now_us(void);
+/* 当前这首歌在哪个歌单源里(定义在 app_player.c; 与混音器音源 s_src 不是一回事)。写: 播放器任务(办"播放"命令时);
+ * 读: 任意任务(一个字节) */
+extern uint8_t s_lib_src;
+/* 当前播放的歌单源里的歌: 下面的都按 s_lib_src 取(2026-11-30 之前只有"我喜欢的音乐"一个源) */
 uint32_t lib_count(void);
+cube_lib_state_t lib_state(void);
+const ncm_song_info_t *lib_song(size_t index);
+void lib_mark_unplayable(size_t index);       /* 播放器试过某一首: 取不到地址 */
 pl_act_t poll_cmd(int32_t *next_index);
 pl_act_t wait_cmd(uint32_t ms, int32_t *next_index);
 

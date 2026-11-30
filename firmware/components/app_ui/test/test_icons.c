@@ -63,6 +63,40 @@ static void test_shapes(void)
     CHECK(is_fg(buf[8 * 48 + 24]) && is_bg(buf[8 * 48 + 12]) && is_bg(buf[8 * 48 + 36]), "音柱: 只有中间那根够高");
     CHECK(is_bg(buf[30 * 48 + 36]), "音柱: 右边那根最矮");
     CHECK(is_bg(buf[24 * 48 + 18]) && is_bg(buf[24 * 48 + 30]), "音柱: 根与根之间是背景");
+
+    /* 上一首: NEXT 的水平镜像(左竖条 + 左指三角) */
+    draw(UI_ICON_PREV, 48, buf);
+    CHECK(is_fg(buf[24 * 48 + 12]) && is_fg(buf[24 * 48 + 32]), "上一首: 左竖条与三角内是前景");
+    CHECK(is_bg(buf[24 * 48 + 18]), "上一首: 竖条和三角之间是背景");
+    CHECK(is_bg(buf[24 * 48 + 3]) && is_bg(buf[24 * 48 + 45]), "上一首: 两侧是背景");
+
+    /* 心形: 左右上瓣、中部、下尖是前景; 顶部中凹与下角是背景 */
+    draw(UI_ICON_HEART, 48, buf);
+    CHECK(is_fg(buf[16 * 48 + 15]) && is_fg(buf[16 * 48 + 33]), "心形: 左右两瓣是前景");
+    CHECK(is_fg(buf[26 * 48 + 24]) && is_fg(buf[38 * 48 + 24]), "心形: 中心与下尖是前景");
+    CHECK(is_bg(buf[8 * 48 + 24]), "心形: 顶凹处是背景");
+    CHECK(is_bg(buf[40 * 48 + 6]) && is_bg(buf[40 * 48 + 42]), "心形: 左下与右下是背景");
+
+    /* 日历: 顶双耳、方框边、中心圆点是前景; 框内环空是背景 */
+    draw(UI_ICON_CALENDAR, 48, buf);
+    CHECK(is_fg(buf[9 * 48 + 15]) && is_fg(buf[9 * 48 + 33]), "日历: 顶双耳是前景");
+    CHECK(is_fg(buf[27 * 48 + 24]), "日历: 中心圆点是前景");
+    CHECK(is_fg(buf[39 * 48 + 24]) && is_fg(buf[27 * 48 + 9]), "日历: 下边与左边轮廓是前景");
+    CHECK(is_bg(buf[27 * 48 + 16]) && is_bg(buf[27 * 48 + 32]), "日历: 框内点两侧留空是背景");
+    CHECK(is_bg(buf[2 * 48 + 2]), "日历: 四角是背景");
+
+    /* 趋势/热门: 三根递增竖条(左矮中中右高) */
+    draw(UI_ICON_TREND, 48, buf);
+    CHECK(is_fg(buf[34 * 48 + 11]) && is_fg(buf[34 * 48 + 24]) && is_fg(buf[34 * 48 + 37]), "趋势: 底部三根都是前景");
+    CHECK(is_bg(buf[22 * 48 + 11]) && is_fg(buf[22 * 48 + 24]) && is_fg(buf[22 * 48 + 37]), "趋势: 中段中右两根在、左根不在");
+    CHECK(is_bg(buf[12 * 48 + 11]) && is_bg(buf[12 * 48 + 24]) && is_fg(buf[12 * 48 + 37]), "趋势: 高段仅右根在");
+    CHECK(is_bg(buf[34 * 48 + 17]) && is_bg(buf[34 * 48 + 30]), "趋势: 柱间空隙是背景");
+
+    /* 右折箭头 ›: 顶点与上下两臂是前景, 左侧怀中与右外侧是背景 */
+    draw(UI_ICON_CHEVRON_R, 48, buf);
+    CHECK(is_fg(buf[24 * 48 + 30]), "箭头: 折角顶点是前景");
+    CHECK(is_fg(buf[17 * 48 + 24]) && is_fg(buf[31 * 48 + 24]), "箭头: 上下两斜臂是前景");
+    CHECK(is_bg(buf[24 * 48 + 17]) && is_bg(buf[24 * 48 + 40]), "箭头: 怀中与右外侧是背景");
 }
 
 static void test_edges(void)

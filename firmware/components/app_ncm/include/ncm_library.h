@@ -34,7 +34,43 @@ typedef struct {
     bool      (*logged_in)(void);                      /* app_session_logged_in */
 } ncm_deps_t;
 
+/* 歌单源(2026-11-30 界面重新设计): 主页上的几个入口各对应一份歌单。数值与界面契约的 ui_source_t 一致
+ * (装配层有编译期核对)。三个源登录后都自动载入 */
+typedef enum {
+    NCM_SRC_DAILY = 0,          /* 每日推荐(一个请求, 30 首左右) */
+    NCM_SRC_HOT   = 1,          /* 热门歌曲 = 平台的热歌榜(用户 2026-11-30 定; 一个歌单, 实测 200 首) */
+    NCM_SRC_LIKED = 2,          /* 我喜欢的音乐 */
+    NCM_SRC_COUNT = 3,
+} ncm_source_t;
+
 esp_err_t app_ncm_start(const ncm_deps_t *deps);   /* 创建 ncm 任务; 已登录则立即开始载入歌单 */
+
+/* ---- 按歌单源取(下面不带 _src 的老接口都只对"我喜欢的音乐"有效, 数值相同) ---- */
+/* 请把某个源的歌单备好: 已经有了(或在载入)就不动, 出过错 / 还没载入过才载入。只投队列, 立刻返回 */
+esp_err_t app_ncm_load_source(ncm_source_t src);
+cube_lib_state_t app_ncm_src_state(ncm_source_t src);
+size_t app_ncm_src_count(ncm_source_t src);
+const ncm_song_info_t *app_ncm_src_song(ncm_source_t src, size_t index);
+const ncm_playlist_t *app_ncm_src_playlist(ncm_source_t src);     /* NULL = 这个源现在不可读 */
+/* 整首拷给别的任务(界面在 LVGL 任务里读) */
+bool app_ncm_src_song_copy(ncm_source_t src, size_t index, ncm_song_info_t *out);
+void app_ncm_src_mark_unplayable(ncm_source_t src, size_t index);
+
+/* ---- 歌词(2026-11-30): ncm 任务只缓存"最近问过的那一首" ---- */
+typedef struct {
+    uint8_t  state;             /* cube_lyric_state_t */
+    uint64_t song_id;           /* 缓存的是哪一首的结论; 0 = 还没有 */
+    uint16_t line_count;        /* 行数 */
+    bool     timed;             /* 带时间戳 */
+} ncm_lyric_info_t;
+
+/* 请 ncm 任务去取某一首的歌词(有了结论会发 CUBE_EVT_LYRIC)。缓存里已经是这一首的结论就只重发事件 */
+esp_err_t app_ncm_request_lyric(uint64_t song_id);
+void app_ncm_lyric_info(ncm_lyric_info_t *out);
+/* 把某一首的时间戳拷出来(每行一个), 返回实际行数(0 = 缓存里不是这一首, 或者没有带时间戳的歌词) */
+uint16_t app_ncm_lyric_copy_times(uint64_t song_id, uint32_t *out, uint16_t cap);
+/* 取第 idx 行(整行拷贝)。返回 false = 缓存里不是这一首, 或者没有这一行 */
+bool app_ncm_lyric_line(uint64_t song_id, uint16_t idx, ncm_lyric_line_t *out);
 esp_err_t app_ncm_lib_reload(void);                /* 重新载入歌单 */
 esp_err_t app_ncm_request_url(uint64_t song_id);  /* 请 ncm 任务去取一首歌的地址 */
 

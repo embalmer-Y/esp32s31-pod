@@ -9,7 +9,9 @@
  *     (设备侧 lvgl_port_lock), 页面只在 LVGL 任务里读。
  *   - ui_ctl_* 是页面 → 设备的控制请求, 由设备后端实现。
  *
- * 模型按功能分组(系统 / 网络 / 配网 / 登录 / 歌单 / 播放 / 提示), 见文件后半; 页面只读自己那一组。
+ * 模型按功能分组(系统 / 网络 / 配网 / 登录 / 歌单 / 播放 / 歌词 / 提示), 见文件后半; 页面只读自己那一组。
+ *   (2026-11-30 界面重新设计: 歌单从一份变成"每个歌单源一份", 播放器多带当前歌的信息, 新增歌词一组。设备后端先把新加的部分
+ *    接成空实现 —— 每日推荐 / 热门歌曲两个源是 UI_LIB_UNAVAILABLE, 歌词是 UI_LYRIC_NONE, 真数据随后接上。)
  * 枚举的数值要和事件词汇表(pod_events.h)里对应的一致 —— 断言放在能同时看到两边的装配层(main/ui_port_model.c),
  * 本组件不依赖事件词汇表。
  */
@@ -51,7 +53,16 @@ typedef enum {
     UI_LIB_READY,               /* 载入完成 */
     UI_LIB_EMPTY,               /* 一首歌都没有 */
     UI_LIB_ERROR,               /* 载入失败(稍后自动重试) */
+    UI_LIB_UNAVAILABLE,         /* 这个歌单源的数据没有接上(现在三个源都接上了, 留着备用): 不会自己好, 界面显示"暂不可用" */
 } ui_lib_state_t;
+
+/* 歌单源: 主页的几个入口。数值只在界面契约里有意义(事件词汇表里没有对应的枚举) */
+typedef enum {
+    UI_SRC_DAILY = 0,           /* 每日推荐 */
+    UI_SRC_HOT   = 1,           /* "热门歌曲(平台的榜单)"(指平台的榜单还是最近播放过的歌, 用户还没有定) */
+    UI_SRC_LIKED = 2,           /* 我喜欢的音乐 */
+    UI_SRC_COUNT = 3,
+} ui_source_t;
 
 /* 播放器状态(DESIGN.md §5.4) —— 数值与事件总线上的 cube_player_state_t 一致 */
 typedef enum {
@@ -159,11 +170,40 @@ typedef struct {
     char     name[96];          /* 歌单名 */
 } ui_lib_t;
 
-/* 播放器(主页的迷你播放条与行状态) */
+/* 播放器: 列表页底部的控制栏、单曲播放页、列表里"正在播放"的那一行 */
 typedef struct {
     ui_player_state_t state;
-    int32_t  index;             /* 当前这首的序号; -1 = 没在播 */
+    int32_t  index;             /* 当前这首在 source 里的序号; -1 = 没在播 */
+    uint32_t pos_ms;            /* 播放进度; 没在播 = 0(每次节拍更新) */
+    uint32_t duration_ms;       /* 当前这首的总时长; 0 = 不知道 */
+    /* 下面三项是"当前是哪一首", 设备后端在持锁时一起更新(页面拿 song_id 判断换歌了没有) */
+    ui_source_t source;         /* 当前这首属于哪个歌单源 */
+    uint64_t song_id;           /* 当前这首的歌 id; 0 = 没在播 */
+    char     title[96];         /* 当前这首的歌名(UTF-8) */
+    char     artist[96];        /* 当前这位歌手(UTF-8) */
 } ui_player_t;
+
+/* 歌词(单曲播放页) */
+typedef enum {
+    UI_LYRIC_IDLE = 0,          /* 没在播 */
+    UI_LYRIC_LOADING,           /* 正在取这一首的歌词 */
+    UI_LYRIC_READY,             /* 有带时间戳的歌词: 可以跟着进度滚动 */
+    UI_LYRIC_UNSYNCED,          /* 有歌词但没有时间戳: 只能整段显示 */
+    UI_LYRIC_NONE,              /* 没有歌词(纯音乐)、或者没取到 */
+} ui_lyric_state_t;
+
+typedef struct {
+    ui_lyric_state_t state;
+    uint64_t song_id;           /* 这份歌词属于哪一首; 与 player.song_id 不一样就是还没跟上 */
+    uint16_t line_count;        /* 歌词行数 */
+    uint32_t version;           /* 换了一份歌词就 +1: 页面看到变了才重新取行 */
+} ui_lyric_t;
+
+/* 一行歌词: 页面经 ui_ctl_lyric_line 按行号要(歌词可能上百行, 不整体放进模型) */
+typedef struct {
+    uint32_t time_ms;           /* 这一行开始的时间 */
+    char     text[128];         /* 歌词正文(UTF-8, 已去掉时间戳) */
+} ui_lyric_line_t;
 
 /* 限时提示(全机共用的那一个胶囊, 页面管理器管): 后面两个是"来了新的"的序号, 页面看到序号变了才动 */
 typedef struct {
@@ -178,8 +218,9 @@ typedef struct {
     ui_net_t    net;
     ui_prov_t   prov;
     ui_login_t  login;
-    ui_lib_t    lib;
+    ui_lib_t    libs[UI_SRC_COUNT];   /* 每个歌单源一份(下标是 ui_source_t) */
     ui_player_t player;
+    ui_lyric_t  lyric;
     ui_hint_t   hint;
 } ui_model_t;
 
@@ -191,10 +232,27 @@ void ui_ctl_set_volume(int percent);
 void ui_ctl_volume_step(int delta);      /* 按键调音量: 一次 +5 / −5(到 0 或 100 停住) */
 void ui_ctl_set_brightness(int percent);
 void ui_ctl_login_refresh(void);       /* 用户点了"刷新二维码" */
-bool ui_ctl_lib_row(int index, ui_lib_row_t *out);   /* 按序号取一首歌(在 LVGL 任务里被调)。返回 false = 这个序号上暂时没有歌 */
-void ui_ctl_play(int index);           /* 从第 index 首开始播("播放全部" = 0; 点某一行的序号) */
+
+/* ---- 歌单与播放 ---- */
+/* 用户点进了主页上的某个歌单源: 请设备把它的歌单备好(已经就绪的不用再做什么) */
+void ui_ctl_load_source(ui_source_t src);
+/* 按歌单源和序号取一首歌(在 LVGL 任务里被调)。返回 false = 这个源 / 这个序号上暂时没有歌 */
+bool ui_ctl_lib_row_ex(ui_source_t src, int index, ui_lib_row_t *out);
+/* 播放某个歌单源的第 index 首(之后上一首 / 下一首都在这个源里走) */
+void ui_ctl_play_ex(ui_source_t src, int index);
+void ui_ctl_prev(void);                /* 上一首 */
 void ui_ctl_toggle(void);              /* 播放中 → 暂停; 暂停中 → 续播 */
 void ui_ctl_next(void);                /* 下一首 */
+/* 同上两个的老名字, 只对"我喜欢的音乐"有效(第一版界面在用) */
+bool ui_ctl_lib_row(int index, ui_lib_row_t *out);
+void ui_ctl_play(int index);
+
+/* ---- 歌词(在 LVGL 任务里被调; song_id 要等于 ui_model()->lyric.song_id, 不是就当没有) ---- */
+/* 把某一首的歌词时间戳拷出来(每行一个), 返回实际拷到的行数(0 = 没有带时间戳的歌词)。
+ * 页面在 lyric.version 变了的时候调一次, 之后按播放进度自己在里面找当前行 */
+uint16_t ui_ctl_lyric_copy_times(uint64_t song_id, uint32_t *out, uint16_t cap);
+/* 取第 idx 行歌词。返回 false = 没有这一行 */
+bool ui_ctl_lyric_line(uint64_t song_id, uint16_t idx, ui_lyric_line_t *out);
 
 #ifdef __cplusplus
 }

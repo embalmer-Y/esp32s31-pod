@@ -1,524 +1,175 @@
 /*
- * ui_page_home.c —— 主页(DESIGN.md §3.2 ③): "我喜欢的音乐"列表 + 迷你播放条 + 提示
+ * ui_page_home.c —— 极简推荐页(UI_SUB_HOME, 设计稿 §2.2)
  *
- *   标题"网易云音乐"(固定在顶上) / 可滚动的列表: 歌单名、首数和昵称、"播放全部"按钮、
- *   一行行歌(序号 / 歌名 / 歌手 / 时长) / 正在播的时候底部浮出迷你播放条(图标、歌名、
- *   下一首、播放暂停) / 提示(2 秒自动消失; 控件是全机共用的 ui_hint, 在 ui_pages.c)。
+ * 布局(460×460 圆屏, R_safe = 218):
+ *   - 顶部极简标题 "推荐"(150, 34, 160×27)
+ *   - 居中纵向 3 张等宽无边框圆角卡片(316×82, r=20, gap=14, y=88/184/280):
+ *       0: 每日推荐(UI_SRC_DAILY)     — 日历图标
+ *       1: 热门歌曲(UI_SRC_HOT)       — 趋势三柱图标
+ *       2: 我喜欢的音乐(UI_SRC_LIKED) — 暗红徽章 + 网易云红心
+ *   - 底部极简留白(UI_CFG_HOME_MINI_BAR == 0, 默认不放播放控制栏)
  *
- * 圆屏(460×460, 可见范围是直径 460 的圆)带来的取舍(2026-11-28 实现时定, DESIGN.md §3.2 ③ 已记):
- *   - 设计图是方屏: 顶部的状态行(设置、电量)放在圆的尖角上, 放不下 —— 电量、设置菜单归 M4;
- *   - 歌单封面归 M4, 这里先不放占位块; 歌单头跟着列表一起滚走, 不占固定的高度;
- *   - 迷你条是一个 260×52 的胶囊, 底边在 y=428: 再往下 / 再宽就出圆了。歌名只放得下几个字;
- *   - 一屏只露出 6 行左右, 行控件建 8 个循环用(DESIGN.md 说"一屏再多几行");
- *   - 正在播放的那行: 歌名变红 + 左边换成音柱图标。音柱不做动画 —— 这块屏任何一次重画都是
- *     整屏 423KB 走 QSPI, 持续动画太贵(DESIGN.md §3.3 的约定);
- *   - 歌名、歌手都用 18px 字库(设计说辅助信息 14px): 中文歌手名要一张 14px 的全字库, 还没生成;
- *     时长、序号以外的数字用 LVGL 自带的 14px 西文字体。
- *
- * 行控件复用: 8 个行对象放在可滚动容器里, 按滚动位置把它们挪到"现在露出来的那几个序号"上,
- * 换了序号才重新取数据、改文字(全帧刷新的屏上, 改一次文字就是重画一次整屏)。
+ * 点击任意卡片推入播放列表页(ui_nav_open_list(src)), 变更检测避免无变化重绘。
  */
 #include <inttypes.h>
 #include <stdio.h>
-#include <string.h>
+
 #include "lvgl.h"
 #include "ui_model.h"
 #include "ui_pages_internal.h"
-#include "ui_icons.h"
 
-#define ROW_H          64
-#define ROW_W          320
-#define ROW_X          70              /* (460 − 320) / 2: 行内容居中; 右端到 x=384, 列表下沿(y≈400)处圆的可视半宽约 155 */
-#define ROWS           8               /* 复用的行数: 一屏最多露出 6 行多一点 */
-#define ROWS_Y         124             /* 列表内容坐标里第一行的位置(歌单头之后) */
-#define LIST_Y         54
-#define LIST_H_FULL    372             /* 没有迷你条: 列表到 y=426 */
-#define LIST_H_BAR     310             /* 有迷你条: 列表到 y=364 */
-#define BAR_W          260
-#define BAR_H          52
-#define BAR_X          100
-#define BAR_Y          376             /* 底边在 y=428 */
-#define BTN_PX         44
-#define LINE_H         27              /* 18px 字库的行高 */
-#define ICON_PX        20              /* 行里的音柱图标 */
-#define BIGICON_PX     24              /* 迷你条按钮里的图标 */
-#define NAME_W         176
-#define NAME_W_TAG     124             /* 带"不可播"标记时歌名让出位置 */
-#define NICK_CHARS     9               /* 歌单头上昵称最多显示几个字(截断在 ui_text_cut) */
-#define TIME_W         56
+#define TITLE_X        150
+#define TITLE_Y        34
+#define TITLE_W        160
+#define TITLE_H        27
+
+#define CARD_X         72
+#define CARD_Y0        88
+#define CARD_W         316
+#define CARD_H         82
+#define CARD_GAP       14
+#define CARD_RADIUS    20
+
+#define BADGE_X        16
+#define BADGE_Y        19
+#define BADGE_SZ       44
+#define BADGE_ICO_PX   24
+#define TEXT_X         74
+#define TEXT_W         198
+#define NAME_Y         14
+#define SUB_Y          44
+#define LINE_H         27
+#define CHEV_X         282
+#define CHEV_Y         31
+#define CHEV_PX        20
 
 typedef struct {
-    lv_obj_t *obj;
-    lv_obj_t *num;          /* 序号 */
-    lv_obj_t *bars;         /* 正在播放: 音柱图标(画布), 替下序号 */
-    lv_obj_t *name;
-    lv_obj_t *artist;
-    lv_obj_t *time;
-    lv_obj_t *tag;          /* "不可播" */
-    int       idx;          /* 这一栏现在绑的序号; -1 = 没绑 */
-    bool      cur;          /* 上次画的时候是不是正在播放的那首 */
-    bool      paused;       /* ……而且暂停着(图标用灰色) */
-    bool      unplayable;
-} row_t;
+    ui_source_t src;
+    ui_icon_t   icon;
+    uint32_t    badge_bg;
+    uint32_t    icon_fg;
+} card_spec_t;
 
-static lv_obj_t *s_list;
-static lv_obj_t *s_spacer;              /* 撑出滚动范围用(高度 = 歌单头 + 行数 × 行高) */
-static lv_obj_t *s_head_name;
-static lv_obj_t *s_head_sub;
-static lv_obj_t *s_btn_all;
-static lv_obj_t *s_skel[3];             /* 骨架屏: 三块灰条 */
-static lv_obj_t *s_msg;                 /* 载入失败 / 空歌单 */
-static lv_obj_t *s_bar;
-static lv_obj_t *s_bar_icon;            /* 画布: 音柱 */
-static lv_obj_t *s_bar_title;
-static lv_obj_t *s_bar_next;            /* 画布: 下一首 */
-static lv_obj_t *s_bar_toggle;          /* 画布: 播放 / 暂停 */
-static row_t s_rows[ROWS];
+static const card_spec_t CARDS[UI_SRC_COUNT] = {
+    { UI_SRC_DAILY, UI_ICON_CALENDAR, UI_MC_BADGE,    UI_MC_ICON    },
+    { UI_SRC_HOT,   UI_ICON_TREND,    UI_MC_BADGE,    UI_MC_ICON    },
+    { UI_SRC_LIKED, UI_ICON_HEART,    UI_MC_HEART_BG, UI_MC_PRIMARY },
+};
 
-static char c_head_sub[96];
-static char c_head_name[96];
-static char c_bar_title[96];
-static char c_msg[96];
-static uint32_t c_count = 0xFFFFFFFFu;
-static uint32_t c_toast_seq;
-static bool c_bar_on;
-static bool c_bar_paused = true;        /* 按钮上的图标现在画的是"播放"(暂停时才这么画) */
-static bool c_skel_on;                  /* 这几个缓存记的是"控件现在是不是藏着", 初值要和建控件时一致 */
-static bool c_msg_on;
-static bool c_btn_all_on;
-static int32_t c_row_tick;              /* 上次重新读可播性的时刻 */
+static lv_obj_t *s_sub_lb[UI_SRC_COUNT];
+static char      c_sub[UI_SRC_COUNT][48];
 
-/* ==================== 小工具 ==================== */
-
-static uint16_t rgb565(uint32_t hex)
+static void card_clicked(lv_event_t *e)
 {
-    return lv_color_to_u16(lv_color_hex(hex));
+    if (ui_nav_suppress_click()) return;
+    ui_source_t src = (ui_source_t)(intptr_t)lv_event_get_user_data(e);
+    ui_nav_open_list(src);
 }
 
-static void redraw_icon(lv_obj_t *canvas, int px, ui_icon_t icon, uint32_t fg, uint32_t bg)
+static void format_sub(char *out, size_t cap, const ui_lib_t *lib)
 {
-    void *buf = lv_obj_get_user_data(canvas);
-    if (buf == NULL) return;
-    ui_icon_draw((uint16_t *)buf, px, icon, rgb565(fg), rgb565(bg));
-    lv_obj_invalidate(canvas);
-}
-
-/* 建一个画布图标; 缓冲用 lv_malloc(落 PSRAM), 存在 user_data 里 */
-static lv_obj_t *make_icon(lv_obj_t *parent, int px, int x, int y, ui_icon_t icon, uint32_t fg, uint32_t bg)
-{
-    lv_obj_t *c = lv_canvas_create(parent);
-    ui_util_set_inert(c);
-    lv_obj_set_size(c, px, px);
-    lv_obj_set_pos(c, x, y);
-    lv_obj_set_style_border_width(c, 0, 0);
-    lv_obj_set_style_pad_all(c, 0, 0);
-    lv_obj_set_style_radius(c, 0, 0);
-    void *buf = lv_malloc((size_t)px * px * sizeof(uint16_t));
-    if (buf != NULL) {
-        lv_canvas_set_buffer(c, buf, px, px, LV_COLOR_FORMAT_RGB565);
-        lv_obj_set_user_data(c, buf);
-        redraw_icon(c, px, icon, fg, bg);
+    switch (lib->state) {
+    case UI_LIB_READY: {
+        uint32_t n = lib->total > 0 ? lib->total : lib->count;
+        snprintf(out, cap, "%" PRIu32 " 首", n);
+        break;
     }
-    return c;
-}
-
-static void plain_obj(lv_obj_t *o)
-{
-    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(o, 0, 0);
-    lv_obj_set_style_shadow_width(o, 0, 0);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_style_radius(o, 0, 0);
-}
-
-/* 单行文字, 放不下就打省略号 */
-static lv_obj_t *line_label(lv_obj_t *parent, uint32_t color, int x, int y, int w)
-{
-    lv_obj_t *lb = ui_util_label(parent, color, "");
-    lv_obj_set_pos(lb, x, y);
-    lv_obj_set_width(lb, w);
-    lv_obj_set_height(lb, LINE_H);
-    lv_label_set_long_mode(lb, LV_LABEL_LONG_MODE_DOTS);
-    return lb;
-}
-
-/* ==================== 行 ==================== */
-
-static void row_clicked(lv_event_t *e)
-{
-    lv_obj_t *row = lv_event_get_target_obj(e);
-    ui_ctl_play((int)(intptr_t)lv_obj_get_user_data(row));
-}
-
-/* 每栏的变更检测缓存(跟着行控件走, 不跟歌走) */
-static struct {
-    uint32_t name_color;
-    uint32_t artist_color;
-    bool     tag_hidden;
-} c_row[ROWS];
-
-static void make_row(int i)
-{
-    row_t *r = &s_rows[i];
-    r->idx = -1;
-    lv_obj_t *row = lv_button_create(s_list);
-    r->obj = row;
-    lv_obj_set_size(row, ROW_W, ROW_H);
-    lv_obj_set_pos(row, ROW_X, ROWS_Y);
-    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(row, lv_color_hex(UI_C_LINE), LV_STATE_PRESSED);   /* 按下整行高亮 */
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
-    lv_obj_set_style_radius(row, 12, 0);
-    lv_obj_set_style_border_width(row, 0, 0);
-    lv_obj_set_style_shadow_width(row, 0, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_add_event_cb(row, row_clicked, LV_EVENT_CLICKED, NULL);
-
-    r->num = line_label(row, UI_C_TEXT2, 4, 21, 28);
-    lv_obj_set_style_text_align(r->num, LV_TEXT_ALIGN_CENTER, 0);
-    r->bars = make_icon(row, ICON_PX, 8, 22, UI_ICON_BARS, UI_C_PRIMARY, UI_C_BG);
-    lv_obj_set_hidden(r->bars, true);
-    r->name = line_label(row, UI_C_TEXT, 36, 6, NAME_W);
-    r->time = line_label(row, UI_C_TEXT2, ROW_W - 6 - TIME_W, 10, TIME_W);
-    lv_obj_set_style_text_font(r->time, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_align(r->time, LV_TEXT_ALIGN_RIGHT, 0);
-    r->artist = line_label(row, UI_C_TEXT2, 36, 35, NAME_W);
-    r->tag = line_label(row, UI_C_TEXT3, ROW_W - 6 - 72, 35, 72);
-    lv_obj_set_style_text_align(r->tag, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_label_set_text(r->tag, "不可播");
-    lv_obj_set_hidden(r->tag, true);
-    c_row[i].tag_hidden = true;
-    c_row[i].name_color = 0xFFFFFFFFu;
-    c_row[i].artist_color = 0xFFFFFFFFu;
-
-    lv_obj_t *sep = lv_obj_create(row);
-    ui_util_set_inert(sep);
-    lv_obj_set_size(sep, ROW_W - 40, 1);
-    lv_obj_set_pos(sep, 20, ROW_H - 1);
-    lv_obj_set_style_bg_color(sep, lv_color_hex(UI_C_LINE), 0);
-    lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(sep, 0, 0);
-    lv_obj_set_style_pad_all(sep, 0, 0);
-
-    lv_obj_set_hidden(row, true);
-}
-
-/* 画一行的"状态"(是不是正在播放的那首、暂停没有、能不能播): 值变了才动。
- * force = 这一栏刚换了序号, 不管值变没变全部重画一遍 */
-static void row_state(row_t *r, bool cur, bool paused, bool unplayable, bool force)
-{
-    int i = (int)(r - s_rows);
-    if (force || cur != r->cur) {
-        lv_obj_set_hidden(r->num, cur);
-        lv_obj_set_hidden(r->bars, !cur);
-    }
-    if (cur && (force || cur != r->cur || paused != r->paused)) {
-        redraw_icon(r->bars, ICON_PX, UI_ICON_BARS, paused ? UI_C_TEXT2 : UI_C_PRIMARY, UI_C_BG);
-    }
-    if (force || unplayable != r->unplayable) {
-        lv_obj_set_width(r->name, unplayable ? NAME_W_TAG : NAME_W);
-        lv_obj_set_width(r->artist, unplayable ? NAME_W_TAG : NAME_W);
-    }
-    ui_util_set_hidden_if_changed(r->tag, &c_row[i].tag_hidden, !unplayable);
-    uint32_t name_color = unplayable ? UI_C_TEXT3 : (cur && !paused ? UI_C_PRIMARY : UI_C_TEXT);
-    ui_util_set_text_color_if_changed(r->name, &c_row[i].name_color, name_color);
-    ui_util_set_text_color_if_changed(r->artist, &c_row[i].artist_color, unplayable ? UI_C_TEXT3 : UI_C_TEXT2);
-    r->cur = cur;
-    r->paused = paused;
-    r->unplayable = unplayable;
-}
-
-/* 把 8 个行对象绑到"现在露出来的那几个序号"上。换了序号才取数据、改文字 */
-static void rebind(bool refetch)
-{
-    const ui_model_t *m = ui_model();
-    int32_t sy = lv_obj_get_scroll_y(s_list);
-    int first = (int)(sy / ROW_H) - 1;
-    if (first < 0) first = 0;
-    bool cur_valid = (m->player.state != UI_PLAYER_IDLE && m->player.index >= 0);
-    bool paused = (m->player.state == UI_PLAYER_PAUSED);
-    for (int i = 0; i < ROWS; i++) {
-        row_t *r = &s_rows[i];
-        int idx = first + i;
-        bool moved = (idx != r->idx);
-        if (moved) {
-            if ((uint32_t)idx >= m->lib.count) {
-                /* 这个序号上还没有歌: 藏起来, 但不算"绑过"(idx 留 -1), 歌到了下一拍会重新绑 */
-                r->idx = -1;
-                lv_obj_set_hidden(r->obj, true);
-                continue;
-            }
-            r->idx = idx;
-            lv_obj_set_pos(r->obj, ROW_X, ROWS_Y + idx * ROW_H);
-            lv_obj_set_user_data(r->obj, (void *)(intptr_t)idx);
-            lv_obj_set_hidden(r->obj, false);
-        }
-        if ((uint32_t)idx >= m->lib.count) continue;
-
-        ui_lib_row_t d;
-        if ((moved || refetch) && ui_ctl_lib_row(idx, &d) && d.valid) {
-            if (moved) {
-                char t[16];
-                snprintf(t, sizeof(t), "%d", idx + 1);
-                lv_label_set_text(r->num, t);
-                lv_label_set_text(r->name, d.name);
-                lv_label_set_text(r->artist, d.artist);
-                ui_text_time(t, sizeof(t), d.duration_ms);
-                lv_label_set_text(r->time, t);
-            }
-            row_state(r, cur_valid && idx == m->player.index, paused, d.unplayable, moved);
-        } else if (moved) {
-            /* 这个序号上暂时取不到歌(载入中数组刚换): 先放个占位, 下一拍再取 */
-            lv_label_set_text(r->num, "");
-            lv_label_set_text(r->name, "…");
-            lv_label_set_text(r->artist, "");
-            lv_label_set_text(r->time, "");
-            row_state(r, false, false, false, true);
+    case UI_LIB_LOADING:
+        if (lib->total > 0 && lib->count > 0) {
+            snprintf(out, cap, "载入中 %" PRIu32 "/%" PRIu32 "…", lib->count, lib->total);
         } else {
-            row_state(r, cur_valid && idx == m->player.index, paused, r->unplayable, false);
+            snprintf(out, cap, "载入中…");
         }
+        break;
+    case UI_LIB_EMPTY:
+        snprintf(out, cap, "暂无歌曲");
+        break;
+    case UI_LIB_ERROR:
+        snprintf(out, cap, "载入失败");
+        break;
+    case UI_LIB_UNAVAILABLE:
+        snprintf(out, cap, "暂不可用");
+        break;
+    case UI_LIB_NONE:
+    default:
+        snprintf(out, cap, "点击浏览");
+        break;
     }
 }
-
-static void scroll_cb(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    rebind(false);
-}
-
-/* ==================== 迷你条 / 提示 ==================== */
-
-static void bar_toggle_clicked(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    ui_ctl_toggle();
-}
-
-static void bar_next_clicked(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    ui_ctl_next();
-}
-
-static void play_all_clicked(lv_event_t *e)
-{
-    LV_UNUSED(e);
-    ui_ctl_play(0);
-}
-
-static const char *toast_text(ui_toast_t t)
-{
-    switch (t) {
-    /* 中文句子用全角标点: 这个字库里半角逗号看着像一撇(2026-11-28 截屏核对) */
-    case UI_TOAST_SKIP:     return "该歌曲暂时无法播放，已跳过";
-    case UI_TOAST_NET:      return "网络出错，播放已停止";
-    case UI_TOAST_ALL_SKIP: return "连着太多首都无法播放，已停止";
-    case UI_TOAST_TRIAL:    return "这首歌只能试听片段";
-    default:                return "";
-    }
-}
-
-/* ==================== 页面接口 ==================== */
 
 static void create(lv_obj_t *root, int w, int h)
 {
     (void)w; (void)h;
 
-    /* ---- 可滚动的列表(歌单头 + 行都在它的内容坐标里) ---- */
-    s_list = lv_obj_create(root);
-    lv_obj_set_pos(s_list, 0, LIST_Y);
-    lv_obj_set_size(s_list, 460, LIST_H_FULL);
-    plain_obj(s_list);
-    lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_event_cb(s_list, scroll_cb, LV_EVENT_SCROLL, NULL);
-
-    s_spacer = lv_obj_create(s_list);
-    ui_util_set_inert(s_spacer);
-    plain_obj(s_spacer);
-    lv_obj_set_size(s_spacer, 1, ROWS_Y + 30);
-    lv_obj_set_pos(s_spacer, 0, 0);
-
-    s_head_name = ui_util_label(s_list, UI_C_TEXT, "我喜欢的音乐");
-    lv_obj_set_pos(s_head_name, 0, 6);
-    lv_obj_set_width(s_head_name, 460);
-    lv_obj_set_style_text_align(s_head_name, LV_TEXT_ALIGN_CENTER, 0);
-
-    s_head_sub = ui_util_label(s_list, UI_C_TEXT2, "");
-    lv_obj_set_pos(s_head_sub, 0, 36);
-    lv_obj_set_width(s_head_sub, 460);
-    lv_obj_set_style_text_align(s_head_sub, LV_TEXT_ALIGN_CENTER, 0);
-
-    s_btn_all = ui_util_button(s_list, "▶  播放全部", 220, 48, play_all_clicked, NULL);
-    lv_obj_set_pos(s_btn_all, 120, 64);
-
-    /* 骨架屏 */
-    static const int skel_w[3] = { 210, 150, 180 };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *b = lv_obj_create(s_list);
-        ui_util_set_inert(b);
-        lv_obj_set_size(b, skel_w[i], 18);
-        lv_obj_set_pos(b, (460 - skel_w[i]) / 2, ROWS_Y + 22 + i * ROW_H);
-        lv_obj_set_style_bg_color(b, lv_color_hex(UI_C_CARD), 0);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(b, 9, 0);
-        lv_obj_set_style_border_width(b, 0, 0);
-        lv_obj_set_style_pad_all(b, 0, 0);
-        lv_obj_set_hidden(b, true);
-        s_skel[i] = b;
-    }
-
-    for (int i = 0; i < ROWS; i++) make_row(i);
-
-    /* ---- 顶上的标题(后建, 盖在列表上: 行从它底下滚过去) ---- */
-    lv_obj_t *patch = lv_obj_create(root);
-    ui_util_set_inert(patch);
-    lv_obj_set_pos(patch, 0, 0);
-    lv_obj_set_size(patch, 460, LIST_Y);
-    lv_obj_set_style_bg_color(patch, lv_color_hex(UI_C_BG), 0);
-    lv_obj_set_style_bg_opa(patch, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(patch, 0, 0);
-    lv_obj_set_style_pad_all(patch, 0, 0);
-    lv_obj_t *title = ui_util_label(root, UI_C_TEXT, "网易云音乐");
-    lv_obj_set_pos(title, 0, 22);
-    lv_obj_set_width(title, 460);
+    lv_obj_t *title = ui_util_label(root, UI_MC_TEXT, "推荐");
+    lv_obj_set_pos(title, TITLE_X, TITLE_Y);
+    lv_obj_set_size(title, TITLE_W, TITLE_H);
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* ---- 状态文字(载入失败 / 空歌单): 列表中间 ---- */
-    s_msg = ui_util_label(root, UI_C_TEXT2, "");
-    lv_obj_set_pos(s_msg, 80, 200);
-    lv_obj_set_width(s_msg, 300);
-    lv_label_set_long_mode(s_msg, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_style_text_align(s_msg, LV_TEXT_ALIGN_CENTER, 0);
+    for (int i = 0; i < UI_SRC_COUNT; i++) {
+        const card_spec_t *sp = &CARDS[i];
+        int cy = CARD_Y0 + i * (CARD_H + CARD_GAP);
 
-    /* ---- 迷你播放条 ---- */
-    s_bar = lv_obj_create(root);
-    lv_obj_set_pos(s_bar, BAR_X, BAR_Y);
-    lv_obj_set_size(s_bar, BAR_W, BAR_H);
-    lv_obj_set_style_radius(s_bar, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_bar, lv_color_hex(UI_C_CARD), 0);
-    lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_bar, 1, 0);
-    lv_obj_set_style_border_color(s_bar, lv_color_hex(UI_C_LINE), 0);
-    lv_obj_set_style_pad_all(s_bar, 0, 0);
-    lv_obj_add_event_cb(s_bar, bar_toggle_clicked, LV_EVENT_CLICKED, NULL);   /* 点条上的空白处 = 暂停 / 续播 */
+        lv_obj_t *card = lv_button_create(root);
+        lv_obj_set_pos(card, CARD_X, cy);
+        lv_obj_set_size(card, CARD_W, CARD_H);
+        lv_obj_set_style_radius(card, CARD_RADIUS, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(UI_MC_CARD), 0);
+        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(UI_MC_PRESS), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(card, 0, 0);
+        lv_obj_set_style_shadow_width(card, 0, 0);
+        lv_obj_set_style_pad_all(card, 0, 0);
+        lv_obj_add_event_cb(card, card_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)sp->src);
 
-    lv_obj_t *cover = lv_obj_create(s_bar);
-    ui_util_set_inert(cover);
-    lv_obj_set_pos(cover, 6, 6);
-    lv_obj_set_size(cover, 40, 40);
-    lv_obj_set_style_radius(cover, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(cover, lv_color_hex(UI_C_LINE), 0);
-    lv_obj_set_style_bg_opa(cover, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(cover, 0, 0);
-    lv_obj_set_style_pad_all(cover, 0, 0);
-    s_bar_icon = make_icon(s_bar, ICON_PX, 16, 16, UI_ICON_BARS, UI_C_PRIMARY, UI_C_LINE);
+        /* 左侧圆底徽章 + 24×24 图标 */
+        lv_obj_t *badge = lv_obj_create(card);
+        ui_util_set_inert(badge);
+        lv_obj_set_pos(badge, BADGE_X, BADGE_Y);
+        lv_obj_set_size(badge, BADGE_SZ, BADGE_SZ);
+        lv_obj_set_style_radius(badge, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(badge, lv_color_hex(sp->badge_bg), 0);
+        lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(badge, 0, 0);
+        lv_obj_set_style_shadow_width(badge, 0, 0);
+        lv_obj_set_style_pad_all(badge, 0, 0);
+        int ipad = (BADGE_SZ - BADGE_ICO_PX) / 2;
+        (void)ui_util_icon_create(badge, BADGE_ICO_PX, ipad, ipad,
+                                  sp->icon, sp->icon_fg, sp->badge_bg);
 
-    s_bar_title = line_label(s_bar, UI_C_TEXT, 52, 13, 108);
-    s_bar_next = make_icon(s_bar, BIGICON_PX, 170, 14, UI_ICON_NEXT, UI_C_TEXT, UI_C_CARD);
-    lv_obj_t *btn_next = lv_button_create(s_bar);
-    lv_obj_set_pos(btn_next, 160, 4);
-    lv_obj_set_size(btn_next, BTN_PX, BTN_PX);
-    lv_obj_set_style_radius(btn_next, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(btn_next, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(btn_next, 0, 0);
-    lv_obj_set_style_shadow_width(btn_next, 0, 0);
-    lv_obj_set_style_pad_all(btn_next, 0, 0);
-    lv_obj_add_event_cb(btn_next, bar_next_clicked, LV_EVENT_CLICKED, NULL);
+        /* 主标题 */
+        lv_obj_t *name = ui_util_label(card, UI_MC_TEXT, ui_source_title(sp->src));
+        lv_obj_set_pos(name, TEXT_X, NAME_Y);
+        lv_obj_set_size(name, TEXT_W, LINE_H);
+        lv_label_set_long_mode(name, LV_LABEL_LONG_MODE_DOTS);
 
-    lv_obj_t *btn_toggle = lv_button_create(s_bar);
-    lv_obj_set_pos(btn_toggle, 210, 4);
-    lv_obj_set_size(btn_toggle, BTN_PX, BTN_PX);
-    lv_obj_set_style_radius(btn_toggle, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn_toggle, lv_color_hex(UI_C_PRIMARY), 0);
-    lv_obj_set_style_border_width(btn_toggle, 0, 0);
-    lv_obj_set_style_shadow_width(btn_toggle, 0, 0);
-    lv_obj_set_style_pad_all(btn_toggle, 0, 0);
-    lv_obj_add_event_cb(btn_toggle, bar_toggle_clicked, LV_EVENT_CLICKED, NULL);
-    s_bar_toggle = make_icon(btn_toggle, BIGICON_PX, 10, 10, UI_ICON_PLAY, UI_C_TEXT, UI_C_PRIMARY);
-    lv_obj_set_hidden(s_bar, true);
+        /* 副文案(首数 / 载入中 / 暂不可用) */
+        lv_obj_t *sub = ui_util_label(card, UI_MC_TEXT2, "");
+        lv_obj_set_pos(sub, TEXT_X, SUB_Y);
+        lv_obj_set_size(sub, TEXT_W, LINE_H);
+        lv_label_set_long_mode(sub, LV_LABEL_LONG_MODE_DOTS);
+        s_sub_lb[i] = sub;
+        c_sub[i][0] = 0;
+
+        /* 右侧细折箭头 › */
+        (void)ui_util_icon_create(card, CHEV_PX, CHEV_X, CHEV_Y,
+                                  UI_ICON_CHEVRON_R, UI_MC_CHEVRON, UI_MC_CARD);
+    }
 }
 
 static void refresh(void)
 {
     const ui_model_t *m = ui_model();
-
-    /* ---- 歌单头 ---- */
-    char sub[96];
-    if (m->lib.state == UI_LIB_LOADING && m->lib.count < m->lib.total && m->lib.total > 0) {
-        snprintf(sub, sizeof(sub), "载入中 %" PRIu32 " / %" PRIu32 " 首", m->lib.count, m->lib.total);
-    } else if (m->lib.state == UI_LIB_LOADING) {
-        snprintf(sub, sizeof(sub), "载入中…");
-    } else if (m->lib.count > 0) {
-        char nick[40];
-        ui_text_cut(nick, sizeof(nick), m->login.nick, NICK_CHARS);
-        snprintf(sub, sizeof(sub), "%" PRIu32 " 首 · %s", m->lib.state == UI_LIB_READY ? m->lib.total : m->lib.count,
-                 nick);
-    } else {
-        sub[0] = 0;
-    }
-    ui_util_set_text_if_changed(s_head_sub, c_head_sub, sizeof(c_head_sub), sub);
-    ui_util_set_text_if_changed(s_head_name, c_head_name, sizeof(c_head_name),
-                                m->lib.name[0] ? m->lib.name : "我喜欢的音乐");
-    ui_util_set_hidden_if_changed(s_btn_all, &c_btn_all_on, !(m->lib.count > 0));
-
-    /* ---- 状态覆盖层 ---- */
-    bool skel = (m->lib.state == UI_LIB_LOADING && m->lib.count == 0);
-    if (skel != c_skel_on) {
-        c_skel_on = skel;
-        for (int i = 0; i < 3; i++) lv_obj_set_hidden(s_skel[i], !skel);
-    }
-    const char *msg = "";
-    if (m->lib.state == UI_LIB_ERROR) msg = "载入失败，稍后自动重试";
-    else if (m->lib.state == UI_LIB_EMPTY) msg = "还没有喜欢的歌曲\n去网易云音乐 App 里点亮红心吧";
-    else if (m->lib.state == UI_LIB_NONE) msg = "请先登录网易云音乐";
-    ui_util_set_text_if_changed(s_msg, c_msg, sizeof(c_msg), msg);
-    ui_util_set_hidden_if_changed(s_msg, &c_msg_on, (msg[0] == 0));
-
-    /* ---- 行 ---- */
-    if (m->lib.count != c_count) {
-        if (m->lib.count < c_count) {
-            /* 新的一份开始了(首数从多变少): 每一行都重新取数据, 不留着上一份的歌名 */
-            for (int i = 0; i < ROWS; i++) s_rows[i].idx = -1;
-        }
-        c_count = m->lib.count;
-        lv_obj_set_height(s_spacer, ROWS_Y + (int32_t)m->lib.count * ROW_H + 30);
-    }
-    bool refetch = (lv_tick_elaps(c_row_tick) > 1000);     /* 可播性可能变了(播放器试过之后置灰) */
-    if (refetch) c_row_tick = lv_tick_get();
-    rebind(refetch);
-
-    /* ---- 迷你播放条 ---- */
-    bool bar = (m->player.state != UI_PLAYER_IDLE);
-    if (bar != c_bar_on) {
-        c_bar_on = bar;
-        lv_obj_set_hidden(s_bar, !bar);
-        lv_obj_set_height(s_list, bar ? LIST_H_BAR : LIST_H_FULL);
-    }
-    if (bar) {
-        const char *title = "";
-        if (m->player.index >= 0 && (uint32_t)m->player.index < m->lib.count) {
-            ui_lib_row_t d;
-            if (ui_ctl_lib_row(m->player.index, &d) && d.valid) title = d.name;
-        }
-        ui_util_set_text_if_changed(s_bar_title, c_bar_title, sizeof(c_bar_title), title);
-        bool paused = (m->player.state == UI_PLAYER_PAUSED);
-        if (paused != c_bar_paused) {
-            c_bar_paused = paused;
-            redraw_icon(s_bar_toggle, BIGICON_PX, paused ? UI_ICON_PLAY : UI_ICON_PAUSE, UI_C_TEXT, UI_C_PRIMARY);
-            redraw_icon(s_bar_icon, ICON_PX, UI_ICON_BARS, paused ? UI_C_TEXT2 : UI_C_PRIMARY, UI_C_LINE);
-        }
-    }
-
-    /* ---- 提示: 来一条显示 2 秒(控件和计时在 ui_pages.c, 与音量提示共用) ---- */
-    if (m->hint.toast_seq != c_toast_seq) {
-        c_toast_seq = m->hint.toast_seq;
-        ui_hint_text(toast_text(m->hint.toast));
+    for (int i = 0; i < UI_SRC_COUNT; i++) {
+        char buf[48];
+        format_sub(buf, sizeof(buf), &m->libs[CARDS[i].src]);
+        ui_util_set_text_if_changed(s_sub_lb[i], c_sub[i], sizeof(c_sub[i]), buf);
     }
 }
 
-const ui_page_ops_t ui_page_home = {
+const ui_sub_ops_t ui_sub_home = {
     .create = create,
     .refresh = refresh,
-    .touch = NULL,
+    .on_enter = NULL,
+    .on_leave = NULL,
 };

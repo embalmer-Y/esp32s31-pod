@@ -70,7 +70,8 @@ _Static_assert(UI_SAME(UI_PROV_STOPPED, CUBE_PROV_STOPPED) && UI_SAME(UI_PROV_WA
                "ui_prov_state_t 与 cube_prov_state_t 的数值必须一致");
 _Static_assert(UI_SAME(UI_LIB_NONE, CUBE_LIB_NONE) && UI_SAME(UI_LIB_LOADING, CUBE_LIB_LOADING) &&
                UI_SAME(UI_LIB_READY, CUBE_LIB_READY) && UI_SAME(UI_LIB_EMPTY, CUBE_LIB_EMPTY) &&
-               UI_SAME(UI_LIB_ERROR, CUBE_LIB_ERROR),
+               UI_SAME(UI_LIB_ERROR, CUBE_LIB_ERROR) &&
+               UI_SAME(UI_LIB_UNAVAILABLE, CUBE_LIB_UNAVAILABLE),
                "ui_lib_state_t 与 cube_lib_state_t 的数值必须一致");
 _Static_assert(UI_SAME(UI_PLAYER_IDLE, CUBE_PLAYER_IDLE) && UI_SAME(UI_PLAYER_LOADING, CUBE_PLAYER_LOADING) &&
                UI_SAME(UI_PLAYER_PLAYING, CUBE_PLAYER_PLAYING) && UI_SAME(UI_PLAYER_PAUSED, CUBE_PLAYER_PAUSED),
@@ -80,6 +81,10 @@ _Static_assert(UI_SAME(UI_TOAST_NONE, CUBE_PLAYER_TOAST_NONE) && UI_SAME(UI_TOAS
                UI_SAME(UI_TOAST_ALL_SKIP, CUBE_PLAYER_TOAST_ALL_SKIP) &&
                UI_SAME(UI_TOAST_TRIAL, CUBE_PLAYER_TOAST_TRIAL),
                "ui_toast_t 与 cube_player_toast_t 的数值必须一致");
+_Static_assert(UI_SAME(UI_LYRIC_IDLE, CUBE_LYRIC_IDLE) && UI_SAME(UI_LYRIC_LOADING, CUBE_LYRIC_LOADING) &&
+               UI_SAME(UI_LYRIC_READY, CUBE_LYRIC_READY) && UI_SAME(UI_LYRIC_UNSYNCED, CUBE_LYRIC_UNSYNCED) &&
+               UI_SAME(UI_LYRIC_NONE, CUBE_LYRIC_NONE),
+               "ui_lyric_state_t 与 cube_lyric_state_t 的数值必须一致");
 _Static_assert(UI_SAME(UI_BATT_DISCHARGING, CUBE_BATT_DISCHARGING) && UI_SAME(UI_BATT_CHARGING, CUBE_BATT_CHARGING) &&
                UI_SAME(UI_BATT_FULL, CUBE_BATT_FULL) && UI_SAME(UI_BATT_NOT_CHARGING, CUBE_BATT_NOT_CHARGING),
                "ui_batt_state_t 与 cube_batt_state_t 的数值必须一致");
@@ -116,19 +121,87 @@ static void sync_login(bool can_wait)
 static void sync_library(bool can_wait)
 {
     if (!ui_model_lock(can_wait ? pdMS_TO_TICKS(200) : 0)) return;
-    s_model.lib.state = (ui_lib_state_t)app_ncm_lib_state();
-    s_model.lib.count = (uint32_t)app_ncm_lib_count();
-    const ncm_playlist_t *pl = app_ncm_lib_playlist();
-    copy_str(s_model.lib.name, sizeof(s_model.lib.name), pl != NULL ? pl->name : "");
+    for (int src = 0; src < UI_SRC_COUNT; src++) {
+        ui_lib_t *lib = &s_model.libs[src];
+        lib->state = (ui_lib_state_t)app_ncm_src_state((ncm_source_t)src);
+        lib->count = (uint32_t)app_ncm_src_count((ncm_source_t)src);
+        const ncm_playlist_t *pl = app_ncm_src_playlist((ncm_source_t)src);
+        if (pl != NULL) lib->total = pl->track_count;
+        copy_str(lib->name, sizeof(lib->name), pl != NULL ? pl->name : "");
+    }
     ui_model_unlock();
     s_lib_dirty = false;
 }
 
-/* 播放器的标量抄进模型(便宜, 每次节拍都抄; 事件只负责把提示及时送到) */
-static void sync_player(void)
+/* 播放器的标量抄进模型(便宜, 每次节拍都抄; 事件只负责把提示及时送到)。
+ * "当前是哪一首"(歌 id / 歌名 / 歌手)里有字符串, 要持锁写, 所以换歌了才抄一次: 拿不到锁就留着, 下一拍再抄 ——
+ * 那一拍里歌 id 还是上一首的, 页面不会看到"歌名换了、歌 id 没换"的半截状态 */
+static uint64_t s_song_drawn;              /* 模型里的歌 id / 歌名 / 歌手对应哪一首(0 = 没在播) */
+static bool     s_song_dirty = true;
+
+/* ---- 歌词 ----
+ * 模型里的歌词状态换了一份(哪一首、什么状态、几行)就把序号 +1: 页面看到序号变了才重新取 */
+static void set_lyric(ui_lyric_state_t st, uint64_t song_id, uint16_t lines)
+{
+    ui_lyric_t *l = &s_model.lyric;
+    if (l->state == st && l->song_id == song_id && l->line_count == lines) return;
+    l->state = st;
+    l->song_id = song_id;
+    l->line_count = lines;
+    l->version++;                               /* 最后写 */
+}
+
+static void sync_player(bool can_wait)
 {
     s_model.player.state = app_player_state();
     s_model.player.index = app_player_index();
+    s_model.player.pos_ms = app_player_position_ms();
+    s_model.player.duration_ms = app_player_duration_ms();
+    ncm_song_info_t s;
+    uint64_t id = 0;
+    const char *title = "";
+    const char *artist = "";
+    ncm_source_t src = app_player_source();
+    int32_t idx = s_model.player.index;
+    if (s_model.player.state != UI_PLAYER_IDLE && idx >= 0 &&
+        app_ncm_src_song_copy(src, (size_t)idx, &s)) {
+        id = s.id;
+        title = s.name;
+        artist = s.artist;
+    }
+    if (id == s_song_drawn && !s_song_dirty) return;
+    /* 这一首的歌词先问歌单服务"结论有了没有": 有就直接写进模型(比如退回上一首时缓存里还是它);
+     * 没有就先把模型置成"正在取", 解锁之后请它去取 —— 结论会经 CUBE_EVT_LYRIC 回来 */
+    bool cached = false;
+    ncm_lyric_info_t info = {0};
+    if (id != 0) {
+        app_ncm_lyric_info(&info);
+        cached = (info.song_id == id);
+    }
+    if (!ui_model_lock(can_wait ? pdMS_TO_TICKS(200) : 0)) return;
+    s_model.player.source = (ui_source_t)src;
+    s_model.player.song_id = id;
+    copy_str(s_model.player.title, sizeof(s_model.player.title), title);
+    copy_str(s_model.player.artist, sizeof(s_model.player.artist), artist);
+    /* 歌词的状态与"当前是哪一首"在同一把锁里一起写: 页面不会看到"歌换了、歌词还是上一首的" */
+    if (id == 0) {
+        set_lyric(UI_LYRIC_IDLE, 0, 0);                     /* 没在播 = 没有歌词可说 */
+    } else if (cached) {
+        set_lyric((ui_lyric_state_t)info.state, id, info.line_count);
+    } else {
+        set_lyric(UI_LYRIC_LOADING, 0, 0);                  /* 歌 id 先留 0: 结论回来之前页面不会拿它去找歌词 */
+    }
+    ui_model_unlock();
+    s_song_drawn = id;
+    s_song_dirty = false;
+    if (id != 0 && !cached) (void)app_ncm_request_lyric(id);
+}
+
+/* 歌单服务给出了某一首的结论。只认"就是现在这首"的; 属于上一首的不理(下一拍会重新问) */
+static void on_lyric_evt(const cube_lyric_evt_t *e)
+{
+    if (e->song_id != s_song_drawn) return;
+    set_lyric((ui_lyric_state_t)e->state, e->song_id, e->line_count);
 }
 
 /* 生成配网页地址的二维码位图(DESIGN.md §5.1: 屏上的二维码指向 http://192.168.4.1)。
@@ -208,14 +281,17 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
         sync_login(true);
         break;
     case CUBE_EVT_LIBRARY:
-        /* 歌单的总数只在事件里带着(载入中就知道一共多少首) */
+        /* 歌单的总数只在事件里带着(载入中就知道一共多少首); 事件里说是哪个源就更新哪个 */
         if (data == NULL || len != sizeof(cube_library_evt_t)) break;
-        s_model.lib.total = ((const cube_library_evt_t *)data)->total;
         sync_library(true);
+        break;
+    case CUBE_EVT_LYRIC:
+        if (data == NULL || len != sizeof(cube_lyric_evt_t)) break;
+        on_lyric_evt((const cube_lyric_evt_t *)data);
         break;
     case CUBE_EVT_PLAYER:
         if (data == NULL || len != sizeof(cube_player_evt_t)) break;
-        sync_player();
+        sync_player(true);
         if (((const cube_player_evt_t *)data)->toast != CUBE_PLAYER_TOAST_NONE) {
             s_model.hint.toast = (ui_toast_t)((const cube_player_evt_t *)data)->toast;
             s_model.hint.toast_seq++;             /* 页面看到序号变了就重新显示 2 秒 */
@@ -239,7 +315,7 @@ static void port_tick_cb(void *arg)
     /* 登录 / 歌单快照: 上次没抄成(等不到锁)的在这里补 */
     if (s_login_dirty) sync_login(false);
     if (s_lib_dirty) sync_library(false);
-    sync_player();
+    sync_player(false);
 
     /* WiFi 链路信息: 只在联网状态页用得到才读(WiFi 驱动的查询放在定时器任务里, 越少越好) */
     if (s_model.net.state != UI_NET_OFF) {
@@ -254,6 +330,12 @@ static void port_tick_cb(void *arg)
     }
 }
 
+static void port_pos_tick_cb(void *arg)
+{
+    (void)arg;
+    s_model.player.pos_ms = app_player_position_ms();     /* 只读播放器的快照, 便宜 */
+}
+
 /* ---- 初始化(main 在 app_ui_start 之前调用) ---- */
 esp_err_t ui_port_init(void)
 {
@@ -264,6 +346,12 @@ esp_err_t ui_port_init(void)
     s_model.net.state = app_net_has_credentials() ? UI_NET_CONNECTING : UI_NET_OFF;
     s_model.page = UI_PAGE_NET;
     s_model.net.rssi = 127;
+    s_model.player.index = -1;                           /* 没在播 */
+    /* 歌单: 登录之后由歌单组件的事件更新(三个源都会自动载入) */
+    s_model.libs[UI_SRC_DAILY].state = UI_LIB_NONE;
+    s_model.libs[UI_SRC_HOT].state = UI_LIB_NONE;
+    s_model.libs[UI_SRC_LIKED].state = UI_LIB_NONE;
+    s_model.lyric.state = UI_LYRIC_IDLE;
 
     cube_battery_t b;
     if (app_board_battery(&b)) {
@@ -285,6 +373,14 @@ esp_err_t ui_port_init(void)
     err = esp_timer_create(&ta, &tick);
     if (err == ESP_OK) err = esp_timer_start_periodic(tick, 1000000);
     if (err != ESP_OK) ESP_LOGW(TAG, "tick timer: %s", esp_err_to_name(err));
+    /* 进度每 200ms 刷一次(滚动歌词要跟着进度走; 其余的状态照旧 1 秒一次 —— 查 WiFi 链路那些不便宜) */
+    esp_timer_handle_t pos_tick;
+    const esp_timer_create_args_t pa = {
+        .name = "uiport_pos", .callback = port_pos_tick_cb,
+    };
+    err = esp_timer_create(&pa, &pos_tick);
+    if (err == ESP_OK) err = esp_timer_start_periodic(pos_tick, 200000);
+    if (err != ESP_OK) ESP_LOGW(TAG, "pos timer: %s", esp_err_to_name(err));
 
     ESP_LOGI(TAG, "ui_port ready (vol=%d net=%d)", s_model.sys.volume, (int)s_model.net.state);
     return err;

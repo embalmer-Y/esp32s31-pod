@@ -114,8 +114,8 @@ static void cmd_ncm(char *arg)
         printf("  ncm unload: %s\n", esp_err_to_name(app_ncm_debug(NCM_DEBUG_UNLOAD, 0)));
     } else if (strncmp(arg, "probe", 5) == 0) {
         int step = (arg[5] == ' ') ? atoi(arg + 6) : 0;
-        if (step < 0 || step > 6) {
-            printf("  ncm probe: 步骤 0-6\n");
+        if (step < 0 || step > 9) {
+            printf("  ncm probe: 步骤 0-9\n");
             return;
         }
         /* 探测在 ncm 任务里做, 结果看日志(tag ncm) */
@@ -252,9 +252,10 @@ const cli_cmd_t cli_service_cmds[] = {
     CLI_CMD("ncm", NULL, "喜欢的音乐: 状态与前 5 首", cmd_ncm),
     CLI_SUB("ncm", "list <起点>", "再列 20 首"),
     CLI_SUB("ncm", "load | unload", "重载 / 丢掉"),
-    CLI_SUB("ncm", "probe <0-6>",
+    CLI_SUB("ncm", "probe <0-9>",
             "探测接口形态(0 全部 / 1 歌单列表 / 2 歌单详情 / 3 歌曲详情 / 4 取址 / 5 喜欢列表), 看日志" CLI_CONT
-            "| probe 6 喜欢列表与歌单详情两种拿法的顺序对比"),
+            "| probe 6 喜欢列表与歌单详情两种拿法的顺序对比" CLI_CONT
+            "| probe 7 每日推荐歌曲 | probe 8 歌词(库里的第 0 首) | probe 9 热歌榜"),
     CLI_SUB("ncm", "url <序号>", "取这一首的播放地址(只打印结论, 不打印地址)"),
     CLI_SUB("ncm", "speed <序号>", "读前 256KB 测播放流速度"),
     CLI_CMD("play", NULL, "播放器状态与诊断", cmd_play),

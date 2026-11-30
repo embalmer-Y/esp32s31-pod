@@ -70,6 +70,18 @@ echo "== 界面文本小工具( app_ui/ui_text.c: 昵称按字符截断、时长
 run test_text /tmp/esp-pod-test_text -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_text.c" "$C/app_ui/ui/ui_text.c"
 
+echo "== 左滑返回手势判定( app_ui/ui_gesture.c ) =="
+run test_ui_gesture /tmp/esp-pod-test_ui_gesture -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_ui_gesture.c" "$C/app_ui/ui/ui_gesture.c"
+
+echo "== 歌词同步与 5 槽映射( app_ui/ui_lyric_sync.c ) =="
+run test_ui_lyric_sync /tmp/esp-pod-test_ui_lyric_sync -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_ui_lyric_sync.c" "$C/app_ui/ui/ui_lyric_sync.c"
+
+echo "== 单曲页动画纯整数计算( app_ui/ui_anim_math.c ) =="
+run test_ui_anim_math /tmp/esp-pod-test_ui_anim_math -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_ui_anim_math.c" "$C/app_ui/ui/ui_anim_math.c"
+
 echo "== 小工具: 清零 / 夹取 / UTF-8( cubecore/cube_util.c ) =="
 run test_cube_util /tmp/esp-pod-test_cube_util -I "$C/cubecore/include" \
     "$C/cubecore/test/test_cube_util.c" "$C/cubecore/cube_util.c"

@@ -14,6 +14,8 @@
  *     MUSIC_U(834 字符), 或者没有 MUSIC_U 而是 MUSIC_R_U(162 字符)+ MUSIC_R_T / MUSIC_A_T。
  *   - 歌单、歌曲详情、取播放地址三个接口的形态: 2026-11-28 在已登录的板上探测后定下来
  *     (tools 里没有匿名探测的办法 —— 这三个接口都要登录态), 见 docs/开发台账.md 批次 M3。
+ *   - 每日推荐歌曲、歌词两个接口的形态: 2026-11-30 在已登录的板上探测(`ncm probe 7` / `8`)后定下来,
+ *     口径照 api-enhanced 的 recommend_songs / lyric(都是 weapi 发法), 见 docs/开发台账.md 批次"界面重新设计"。
  */
 #pragma once
 
@@ -148,6 +150,35 @@ typedef struct {
  * 放不下的歌不输出(*skipped 计数; 可空)。返回同上 */
 int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max,
                           size_t *count, size_t *skipped);
+
+/* 每日推荐歌曲(v3/discovery/recommend/songs; 2026-11-30 板上实测: data.dailySongs[] 30 首, 每首的形态与
+ * 歌曲详情的 songs[] 相同, 但不带 privileges[])。可播性不知道(priv_known 为假, 以取地址的结果为准)。
+ * 放不下 / 没有 id 的歌计入 *skipped */
+int ncm_resp_daily_songs(const char *json, ncm_song_info_t *out, size_t max,
+                         size_t *count, size_t *skipped);
+
+/* ---- 歌词(song/lyric; 2026-11-30 板上实测: lrc.lyric 是带时间戳的原文, tlyric.lyric 是外文翻译, 纯音乐时
+ *      nolyric / uncollected 为真) ---- */
+#define NCM_LYRIC_LINES_MAX 300       /* 一首歌最多收多少行(带时间戳的一句算一行) */
+#define NCM_LYRIC_TEXT_MAX  128       /* 一行歌词的容量(UTF-8, 超长按字符边界截断) */
+typedef struct {
+    uint32_t time_ms;                 /* 这一行开始的时间; 没有时间戳的歌词里恒为 0 */
+    char     text[NCM_LYRIC_TEXT_MAX];
+} ncm_lyric_line_t;
+
+typedef struct {
+    bool     has_lyric;               /* lrc.lyric 非空 */
+    bool     no_lyric;                /* 服务器明说没有(nolyric / uncollected) */
+    char    *lrc;                     /* 歌词原文(malloc; has_lyric 为假时 NULL) */
+    char    *trans;                   /* 外文翻译的原文(malloc; 没有就 NULL) —— 首版界面不用 */
+} ncm_lyric_resp_t;
+
+/* 返回同上。成功时 *count 是行数、*timed = 带时间戳。带时间戳时一行可能有多个时间标签, 拆成多行并按时间排好序;
+ * 只有时间标签没有文字的行(表示上一句到此为止)丢掉; [offset:±毫秒] 会加上; [ti:] / [ar:] 这类元数据丢掉。
+ * 不带时间戳时每个非空文字行算一行、time_ms 为 0。放不下的行丢弃 */
+int ncm_resp_lyric(const char *json, ncm_lyric_resp_t *out);
+void ncm_lyric_resp_free(ncm_lyric_resp_t *out);
+int ncm_resp_lrc_parse(const char *lrc, ncm_lyric_line_t *lines, size_t max, size_t *count, bool *timed);
 
 typedef struct {
     bool     ok;                 /* code 200 且地址非空 */

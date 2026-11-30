@@ -233,6 +233,72 @@ static void cmd_utree(char *arg)
     lvgl_port_unlock();
 }
 
+/* ==================== 整屏重绘的帧率(排障) ====================
+ * 这块屏是全帧刷新: 任何一次重画都是整屏重绘 + 整帧走 QSPI 提交。做动画之前要知道它最多能到多少帧 ——
+ * 每帧的时间 = 重绘(取决于页面上有多少控件)+ 传输(整帧 423KB, 取决于面板接口)。测法: 连续 invalidate 屏幕,
+ * 用 LVGL 的刷新事件计帧: LV_EVENT_FLUSH_START ~ LV_EVENT_FLUSH_FINISH 包着端口层的 flush, 端口层在里面等整帧传完,
+ * 所以这段时间就是传输耗时; 每帧剩下的就是重绘。测的是"当前显示的那一页"(先 `page xxx` 再测)。 */
+static uint32_t s_fps_frames;
+static int64_t  s_fps_xfer_us;
+static int64_t  s_fps_t0;
+static lv_timer_t *s_fps_timer;
+
+static void fps_event_cb(lv_event_t *e)
+{
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_RENDER_READY:  s_fps_frames++; break;
+    case LV_EVENT_FLUSH_START:   s_fps_t0 = esp_timer_get_time(); break;
+    case LV_EVENT_FLUSH_FINISH:  s_fps_xfer_us += esp_timer_get_time() - s_fps_t0; break;
+    default: break;
+    }
+}
+
+static void fps_invalidate_cb(lv_timer_t *t)
+{
+    LV_UNUSED(t);
+    lv_obj_invalidate(lv_screen_active());
+}
+
+static void cmd_uifps(char *arg)
+{
+    int ms = (arg != NULL) ? atoi(arg) : 3000;
+    if (ms < 500 || ms > 20000) {
+        printf("  用法: uifps [毫秒=3000]   连续整屏重绘, 报每秒帧数与每帧耗时(500 ~ 20000; 测的是当前显示的那一页)\n");
+        return;
+    }
+    if (!lvgl_port_lock(pdMS_TO_TICKS(2000))) {
+        printf("  uifps: 拿不到 LVGL 锁\n");
+        return;
+    }
+    lv_display_t *d = lv_display_get_default();
+    s_fps_frames = 0;
+    s_fps_xfer_us = 0;
+    lv_display_add_event_cb(d, fps_event_cb, LV_EVENT_RENDER_READY, NULL);
+    lv_display_add_event_cb(d, fps_event_cb, LV_EVENT_FLUSH_START, NULL);
+    lv_display_add_event_cb(d, fps_event_cb, LV_EVENT_FLUSH_FINISH, NULL);
+    s_fps_timer = lv_timer_create(fps_invalidate_cb, 1, NULL);
+    lvgl_port_unlock();
+    int64_t t0 = esp_timer_get_time();
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    int64_t us = esp_timer_get_time() - t0;
+    if (!lvgl_port_lock(pdMS_TO_TICKS(2000))) {
+        printf("  uifps: 测完之后拿不到 LVGL 锁: 重绘停不下来, 临时定时器会一直跑到重启\n");
+        return;
+    }
+    lv_timer_delete(s_fps_timer);
+    lv_display_remove_event_cb_with_user_data(d, fps_event_cb, NULL);
+    lvgl_port_unlock();
+    if (s_fps_frames == 0) {
+        printf("  uifps: %d 毫秒内一帧都没有(屏幕没起来, 或者熄屏中)\n", ms);
+        return;
+    }
+    printf("  uifps: %d 毫秒内 %lu 帧 = %.1f 帧/秒; 每帧 %.2f 毫秒(重绘 %.2f + 传输 %.2f)\n", ms,
+           (unsigned long)s_fps_frames, (double)s_fps_frames * 1e6 / (double)us, (double)us / s_fps_frames / 1000.0,
+           ((double)us / s_fps_frames - (double)s_fps_xfer_us / s_fps_frames) / 1000.0,
+           (double)s_fps_xfer_us / s_fps_frames / 1000.0);
+    printf("  (每帧的传输时间是整帧 423KB 走 QSPI 的时间, 与页面内容无关; 重绘时间随页面上控件的多少变)\n");
+}
+
 /* ==================== 命令表 ==================== */
 
 const cli_cmd_t cli_capture_cmds[] = {
@@ -246,5 +312,6 @@ const cli_cmd_t cli_capture_cmds[] = {
             "把一首歌开头收到的 96KB 压缩数据送出(电脑上复现解码问题用: 先 play grab on 再播)", cmd_pgrab),
     CLI_CMD("tap", "<x> <y>", "注入一次点按", cmd_tap),
     CLI_CMD("drag", "<x0> <y0> <x1> <y1> [毫秒]", "注入一次拖动(没有手指也能调界面)", cmd_drag),
+    CLI_CMD("uifps", "[毫秒]", "连续整屏重绘, 报每秒帧数与每帧耗时(测当前显示的那一页; 做动画之前先看它)", cmd_uifps),
     CLI_END
 };

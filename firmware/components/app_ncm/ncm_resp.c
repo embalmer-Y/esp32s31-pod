@@ -534,20 +534,11 @@ static const cJSON *find_priv(const cJSON *privs, size_t index, const cJSON *son
     return NULL;
 }
 
-int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max, size_t *count,
-                          size_t *skipped)
+/* 歌曲数组 → 每首歌的信息。privs 可以是 NULL(每日推荐的响应不带可播性)。放不下的歌数出来但不输出 */
+static void songs_from(const cJSON *songs, const cJSON *privs, ncm_song_info_t *out, size_t max,
+                       size_t *count, size_t *skipped)
 {
-    if (out == NULL || count == NULL) return NCM_RESP_BAD_JSON;
-    *count = 0;
-    if (skipped != NULL) *skipped = 0;
-    cJSON *root = cJSON_Parse(json != NULL ? json : "");
-    if (root == NULL) return NCM_RESP_BAD_JSON;
-
-    int rc = NCM_RESP_BAD_SHAPE;
-    int code = 0;
-    const cJSON *songs = cJSON_GetObjectItemCaseSensitive(root, "songs");
-    const cJSON *privs = cJSON_GetObjectItemCaseSensitive(root, "privileges");
-    if (get_code(root, &code) && code == 200 && cJSON_IsArray(songs)) {
+    {
         size_t i = 0;
         const cJSON *s = NULL;
         cJSON_ArrayForEach(s, songs) {
@@ -584,10 +575,267 @@ int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max, si
             }
             i++;
         }
+    }
+}
+
+static int songs_response(const char *json, const char *key1, const char *key2, ncm_song_info_t *out,
+                          size_t max, size_t *count, size_t *skipped)
+{
+    if (out == NULL || count == NULL) return NCM_RESP_BAD_JSON;
+    *count = 0;
+    if (skipped != NULL) *skipped = 0;
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    /* 歌曲数组在 key1 下(歌曲详情: 顶层 songs), 或 key1 → key2 下(每日推荐: data.dailySongs) */
+    const cJSON *songs = cJSON_GetObjectItemCaseSensitive(root, key1);
+    if (key2 != NULL && songs != NULL) songs = cJSON_GetObjectItemCaseSensitive(songs, key2);
+    const cJSON *privs = cJSON_GetObjectItemCaseSensitive(root, "privileges");
+    if (get_code(root, &code) && code == 200 && cJSON_IsArray(songs)) {
+        songs_from(songs, privs, out, max, count, skipped);
         rc = NCM_RESP_OK;
     }
     cJSON_Delete(root);
     return rc;
+}
+
+int ncm_resp_songs_detail(const char *json, ncm_song_info_t *out, size_t max, size_t *count,
+                          size_t *skipped)
+{
+    return songs_response(json, "songs", NULL, out, max, count, skipped);
+}
+
+int ncm_resp_daily_songs(const char *json, ncm_song_info_t *out, size_t max, size_t *count,
+                         size_t *skipped)
+{
+    return songs_response(json, "data", "dailySongs", out, max, count, skipped);
+}
+
+/* ---- 歌词 ---- */
+/* 复制一个字符串(malloc; 失败返回 NULL)。不用 strdup: 严格的 C11 下它没有声明 */
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p != NULL) memcpy(p, s, n);
+    return p;
+}
+
+int ncm_resp_lyric(const char *json, ncm_lyric_resp_t *out)
+{
+    if (out == NULL) return NCM_RESP_BAD_JSON;
+    memset(out, 0, sizeof(*out));
+    cJSON *root = cJSON_Parse(json != NULL ? json : "");
+    if (root == NULL) return NCM_RESP_BAD_JSON;
+
+    int rc = NCM_RESP_BAD_SHAPE;
+    int code = 0;
+    if (get_code(root, &code) && code == 200) {
+        rc = NCM_RESP_OK;
+        const cJSON *v = NULL;
+        if ((v = cJSON_GetObjectItemCaseSensitive(root, "nolyric")) != NULL && cJSON_IsTrue(v)) out->no_lyric = true;
+        if ((v = cJSON_GetObjectItemCaseSensitive(root, "uncollected")) != NULL && cJSON_IsTrue(v)) out->no_lyric = true;
+        const cJSON *lrc = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "lrc"), "lyric");
+        if (cJSON_IsString(lrc) && lrc->valuestring != NULL && lrc->valuestring[0] != 0) {
+            out->lrc = dup_str(lrc->valuestring);
+            out->has_lyric = (out->lrc != NULL);
+            if (!out->has_lyric) rc = NCM_RESP_BAD_SHAPE;
+        } else {
+            out->no_lyric = true;                 /* 没给正文也当没有歌词 */
+        }
+        const cJSON *tr = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "tlyric"), "lyric");
+        if (cJSON_IsString(tr) && tr->valuestring != NULL && tr->valuestring[0] != 0) {
+            out->trans = dup_str(tr->valuestring);      /* 拿不到翻译不影响歌词 */
+        }
+    }
+    if (rc != NCM_RESP_OK) ncm_lyric_resp_free(out);
+    cJSON_Delete(root);
+    return rc;
+}
+
+void ncm_lyric_resp_free(ncm_lyric_resp_t *out)
+{
+    if (out == NULL) return;
+    free(out->lrc);
+    free(out->trans);
+    out->lrc = NULL;
+    out->trans = NULL;
+    out->has_lyric = false;
+    out->no_lyric = false;
+}
+
+/* 一个时间标签 "[mm:ss]" / "[mm:ss.xx]" / "[mm:ss.xxx]" / "[mm:ss:xx]"(p 指向 '[' 之后) → 毫秒。
+ * *end 指向 ']' 之后 */
+static bool lrc_time(const char *p, const char *limit, const char **end, uint32_t *ms)
+{
+    const char *q = p;
+    uint32_t mm = 0, ss = 0, frac = 0;
+    int fdigits = 0;
+    if (q >= limit || *q < '0' || *q > '9') return false;
+    while (q < limit && *q >= '0' && *q <= '9') {
+        mm = mm * 10 + (uint32_t)(*q - '0');
+        q++;
+        if (mm > 100000) return false;
+    }
+    if (q >= limit || *q != ':') return false;
+    q++;
+    if (q >= limit || *q < '0' || *q > '9') return false;
+    while (q < limit && *q >= '0' && *q <= '9') {
+        ss = ss * 10 + (uint32_t)(*q - '0');
+        q++;
+        if (ss > 100000) return false;
+    }
+    if (q < limit && (*q == '.' || *q == ':')) {
+        q++;
+        if (q >= limit || *q < '0' || *q > '9') return false;
+        while (q < limit && *q >= '0' && *q <= '9') {
+            if (fdigits < 3) {
+                frac = frac * 10 + (uint32_t)(*q - '0');
+                fdigits++;
+            }
+            q++;
+        }
+    }
+    if (q >= limit || *q != ']') return false;
+    q++;
+    while (fdigits < 3) {
+        frac *= 10;                               /* ".5" → 500, ".25" → 250 */
+        fdigits++;
+    }
+    *ms = (mm * 60 + ss) * 1000 + frac;
+    *end = q;
+    return true;
+}
+
+static bool is_space(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+static int parse_i32(const char *p, const char *limit, int32_t *out)
+{
+    char buf[12];
+    size_t n = (size_t)(limit - p);
+    if (n == 0 || n >= sizeof(buf)) return 0;
+    memcpy(buf, p, n);
+    buf[n] = 0;
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || *end != 0) return 0;
+    *out = (int32_t)v;
+    return 1;
+}
+
+/* 把 [q, end) 里的文字按字符边界拷进 dst(容量 cap, 含结尾的 0): 放不下就停在上一个完整的字符上;
+ * 遇到不合法的字节序列按单个字节原样拷(歌词正文不是以 0 结尾的, 所以不能直接用 cube_utf8_copy) */
+static void copy_span(char *dst, size_t cap, const char *q, const char *end)
+{
+    size_t used = 0;
+    while (q < end) {
+        size_t len = cube_utf8_seq_len(q, (size_t)(end - q));
+        if (len == 0) len = 1;
+        if (used + len + 1 > cap) break;
+        memcpy(dst + used, q, len);
+        used += len;
+        q += len;
+    }
+    dst[used] = 0;
+}
+
+#define LRC_UNSTAMPED UINT32_MAX    /* 不带时间标签的文字行: time_ms 放这个记号(有时间标签的行经过下面的上限, 不会等于它) */
+
+int ncm_resp_lrc_parse(const char *lrc, ncm_lyric_line_t *lines, size_t max, size_t *count, bool *timed)
+{
+    if (count == NULL || timed == NULL || (lines == NULL && max != 0) || (lines != NULL && max == 0)) {
+        return NCM_RESP_BAD_JSON;
+    }
+    *count = 0;
+    *timed = false;
+    if (lrc == NULL) lrc = "";
+    int32_t offset_ms = 0;
+    const char *p = lrc;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        const char *end = eol != NULL ? eol : p + strlen(p);
+        while (end > p && end[-1] == '\r') end--;
+        const char *q = p;
+        uint32_t times[16];
+        size_t nt = 0;
+        while (q < end && *q == '[') {
+            uint32_t ms = 0;
+            const char *ne = NULL;
+            if (!lrc_time(q + 1, end, &ne, &ms)) break;
+            if (nt < sizeof(times) / sizeof(times[0])) times[nt++] = ms;
+            q = ne;
+        }
+        if (nt == 0) {
+            bool meta = false;
+            if (q < end && *q == '[') {
+                /* 元数据行 "["名字":值"]"(ti / ar / al / by / offset …): 名字是 1 ~ 10 个字母。丢掉; 其中
+                 * [offset:±毫秒] 采用(后面还有就以后面的为准)。不是这个形态的方括号按文字算 */
+                const char *cl = memchr(q, ']', (size_t)(end - q));
+                if (cl != NULL) {
+                    const char *c = q + 1;
+                    while (c < cl && ((*c | 32) >= 'a' && (*c | 32) <= 'z')) c++;
+                    meta = (c > q + 1 && c <= q + 11 && c < cl && *c == ':');
+                    if (meta && strncmp(q, "[offset:", 8) == 0) {
+                        int32_t v = 0;
+                        if (parse_i32(q + 8, cl, &v)) offset_ms = v;
+                    }
+                }
+            }
+            if (!meta) {
+                /* 不带时间标签的文字行: 先收着, 全文里出现过时间标签的话最后再丢 */
+                while (q < end && is_space(*q)) q++;
+                while (end > q && is_space(end[-1])) end--;
+                if (end > q && *count < max) {
+                    ncm_lyric_line_t *o = &lines[(*count)++];
+                    memset(o, 0, sizeof(*o));
+                    o->time_ms = LRC_UNSTAMPED;
+                    copy_span(o->text, sizeof(o->text), q, end);
+                }
+            }
+        } else {
+            *timed = true;
+            while (q < end && is_space(*q)) q++;
+            while (end > q && is_space(end[-1])) end--;
+            if (end > q) {
+                /* 有文字: 这一行里的每个时间标签各出一行 */
+                for (size_t k = 0; k < nt && *count < max; k++) {
+                    ncm_lyric_line_t *o = &lines[(*count)++];
+                    memset(o, 0, sizeof(*o));
+                    int64_t t = (int64_t)times[k] + offset_ms;
+                    if (t < 0) t = 0;
+                    if (t > (int64_t)LRC_UNSTAMPED - 1) t = (int64_t)LRC_UNSTAMPED - 1;
+                    o->time_ms = (uint32_t)t;
+                    copy_span(o->text, sizeof(o->text), q, end);
+                }
+            }
+        }
+        p = eol != NULL ? eol + 1 : p + strlen(p);
+    }
+    if (*timed) {
+        /* 全文带时间戳: 丢掉那些不带时间标签的文字行, 再按时间稳定排序(同一时刻的几行保持原来的先后) */
+        size_t w = 0;
+        for (size_t r = 0; r < *count; r++) {
+            if (lines[r].time_ms != LRC_UNSTAMPED) lines[w++] = lines[r];
+        }
+        *count = w;
+        for (size_t i = 1; i < *count; i++) {
+            ncm_lyric_line_t key = lines[i];
+            size_t j = i;
+            while (j > 0 && lines[j - 1].time_ms > key.time_ms) {
+                lines[j] = lines[j - 1];
+                j--;
+            }
+            lines[j] = key;
+        }
+    } else {
+        for (size_t r = 0; r < *count; r++) lines[r].time_ms = 0;    /* 不带时间戳: 每个文字行算一行 */
+    }
+    return NCM_RESP_OK;
 }
 
 int ncm_resp_song_url(const char *json, ncm_song_url_t *out)

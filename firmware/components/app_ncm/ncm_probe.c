@@ -156,6 +156,51 @@ void ncm_probe_run(int step, const ncm_deps_t *deps, const uint64_t *first_ids, 
         free(a);
         free(b);
     }
+    if (step == 7) {
+        /* 每日推荐歌曲(2026-11-30 界面重新设计): api-enhanced 的 recommend_songs —— 只带一个 afresh(可省) */
+        probe_one("discovery/recommend/songs", NCM_PATH_RECOMMEND, NCM_PATH_RECOMMEND_W, "",
+                  "{\"csrf_token\":\"\"}", ncm_api_transport(NCM_API_RECOMMEND), cookie, shape, NCM_SHAPE_LOG_MAX);
+    }
+    if (step == 8) {
+        /* 歌词: 库里的第 0 首。响应里有歌词正文, 日志只打结构(ncm_resp_shape 不打字符串的值) */
+        if (n_first == 0) {
+            ESP_LOGW(TAG, "probe: library empty, load it first (`ncm load`)");
+        } else {
+            uint64_t id = first_ids[0];
+            snprintf(form, sizeof(form), "id=%llu&lv=-1&kv=-1&tv=-1", (unsigned long long)id);
+            snprintf(body, sizeof(body), "{\"id\":%llu,\"lv\":-1,\"kv\":-1,\"tv\":-1,\"_nmclfl\":1,\"csrf_token\":\"\"}",
+                     (unsigned long long)id);
+            probe_one("song/lyric", NCM_PATH_LYRIC, NCM_PATH_LYRIC_W, form, body,
+                      ncm_api_transport(NCM_API_LYRIC), cookie, shape, NCM_SHAPE_LOG_MAX);
+        }
+    }
+    if (step == 9) {
+        /* 热歌榜(用户 2026-11-30 定: "热门歌曲" = 平台的热门歌曲): 网易云的热歌榜是一个歌单(id 3778678), 走"歌单详情 → 歌曲详情" */
+        uint64_t *ids = heap_caps_malloc(NCM_LIB_SONG_MAX * sizeof(uint64_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        ncm_song_info_t *songs = heap_caps_calloc(1000, sizeof(ncm_song_info_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t n = 0, got = 0, skipped = 0;
+        uint32_t total = 0;
+        esp_err_t err = ESP_ERR_NO_MEM;
+        if (ids != NULL && songs != NULL) {
+            snprintf(form, sizeof(form), "id=%llu&n=%d&s=0", NCM_HOT_PLAYLIST_ID, NCM_TRACKIDS_N);
+            snprintf(body, sizeof(body), "{\"id\":%llu,\"n\":%d,\"s\":0,\"csrf_token\":\"\"}",
+                     NCM_HOT_PLAYLIST_ID, NCM_TRACKIDS_N);
+            probe_one("hot toplist (playlist/detail)", NCM_PATH_TRACKIDS, NCM_PATH_TRACKIDS_W, form, body,
+                      ncm_api_transport(NCM_API_TRACKIDS), cookie, shape, NCM_SHAPE_LOG_MAX);
+            err = ncm_api_track_ids_n(cookie, NCM_HOT_PLAYLIST_ID, NCM_TRACKIDS_N, ids, NCM_LIB_SONG_MAX, &n, &total);
+            if (err == ESP_OK) {
+                ESP_LOGI(TAG, "  -> hot: %u ids (trackCount %u)", (unsigned)n, (unsigned)total);
+                err = ncm_api_songs_detail(cookie, ids, n > 1000 ? 1000 : n, songs, 1000, &got, &skipped);
+                if (err == ESP_OK) {
+                    ESP_LOGI(TAG, "  -> hot: %u songs with details (%u skipped); first: playable_hint %d, %u ms",
+                             (unsigned)got, (unsigned)skipped, (int)songs[0].playable, (unsigned)songs[0].duration_ms);
+                }
+            }
+        }
+        if (err != ESP_OK) ESP_LOGW(TAG, "probe 9: hot list failed: %s", esp_err_to_name(err));
+        free(ids);
+        free(songs);
+    }
     if (step == 5 || step == 0) {
         snprintf(form, sizeof(form), "uid=%llu", (unsigned long long)uid);
         snprintf(body, sizeof(body), "{\"uid\":%llu,\"csrf_token\":\"\"}", (unsigned long long)uid);

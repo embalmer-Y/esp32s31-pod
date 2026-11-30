@@ -32,7 +32,7 @@ static uint32_t s_tp_read_fail;            /* I2C 读失败累计 */
 
 /* ---- 调试: 注入触摸(CLI `tap` / `drag`)。没有手指也能验证点击和滚动: 注入期间 tp_read_cb 不读
  * 触摸芯片, 按这里给的轨迹报点(dur_ms 内从 (x0, y0) 匀速移到 (x1, y1), 然后松开; 点一下就是
- * 起终点相同)。只许一拍注入: 上一个还没走完就拒绝 ---- */
+ * 起终点相同), 每一拍同样交给页面层(与真实触摸同一个入口)。只许一拍注入: 上一个还没走完就拒绝 ---- */
 static struct {
     volatile bool on;
     int64_t t0_us;
@@ -72,17 +72,20 @@ static void tp_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         return;
     }
     if (s_inject.on) {
+        /* 与真实触摸同一条路: 每一拍也交给页面层(左滑返回的手势靠这个; 2026-11-30 之前注入是旁路的, 手势收不到) */
         int ms = (int)((esp_timer_get_time() - s_inject.t0_us) / 1000);
         if (ms >= s_inject.dur_ms) {
             s_inject.on = false;
             data->state = LV_INDEV_STATE_RELEASED;
             data->point.x = (int16_t)s_inject.x1;
             data->point.y = (int16_t)s_inject.y1;
+            app_ui_touch(false, s_inject.x1, s_inject.y1);
             return;
         }
         data->point.x = (int16_t)(s_inject.x0 + (s_inject.x1 - s_inject.x0) * ms / s_inject.dur_ms);
         data->point.y = (int16_t)(s_inject.y0 + (s_inject.y1 - s_inject.y0) * ms / s_inject.dur_ms);
         data->state = LV_INDEV_STATE_PRESSED;
+        app_ui_touch(true, data->point.x, data->point.y);
         return;
     }
     if (s_tp == NULL) {

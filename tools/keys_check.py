@@ -263,16 +263,18 @@ def run(prefix, skip_play):
             check("6 播放不断: 熄屏 20 秒, 仍在播放且在往前走, 没有新增断粮",
                   off is True and on is False and p1[0] == "播放中" and p1[1] > p0[1] and p1[2] == p0[2],
                   f"熄屏前 {p0} → 熄屏 20 秒后 {p1}(状态, 已播毫秒, 断粮次数); 屏幕状态 off={off} on={on}")
-            # ---- 7 触摸屏蔽: 熄屏时点"播放全部"不起作用 ----
+            # ---- 7 触摸屏蔽: 熄屏时点一首歌不起作用(2026-11-30 起主页是推荐页, 没有"播放全部"了: 先进"我喜欢的音乐"列表) ----
             s.cmd("play stop", 1.0)
+            s.read(1.5)
+            s.cmd("tap 230 321", 1.5)             # 主页第三张卡片 = 我喜欢的音乐 → 列表页
             s.key("bottom long")
-            txt = "\n".join(s.cmd("tap 230 142", 2.5))
+            txt = "\n".join(s.cmd("tap 230 160", 2.5))    # 点第 2 行
             off_tap = not re.search(r"player: play #|player: state: (loading|playing)", txt)
             s.key("bottom long")
             time.sleep(0.5)
-            txt = "\n".join(s.cmd("tap 230 142", 3.0))
+            txt = "\n".join(s.cmd("tap 230 160", 3.0))
             on_tap = re.search(r"player: play #|player: state: loading", txt) is not None
-            check("7 触摸屏蔽: 熄屏时点'播放全部'没反应, 亮屏后有反应", off_tap and on_tap,
+            check("7 触摸屏蔽: 熄屏时点歌没反应, 亮屏后有反应", off_tap and on_tap,
                   f"熄屏时{'没' if off_tap else '有'}反应, 亮屏后{'有' if on_tap else '没'}反应")
             s.cmd("play stop", 1.0)
 

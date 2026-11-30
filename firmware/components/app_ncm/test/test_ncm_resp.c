@@ -994,6 +994,106 @@ static void test_request_rules(void)
 }
 
 
+/* ==================== 每日推荐歌曲 / 歌词(2026-11-30) ==================== */
+static void test_daily_songs(void)
+{
+    ncm_song_info_t out[4];
+    size_t n = 0, skipped = 99;
+    const char *ok = "{\"code\":200,\"data\":{\"dailySongs\":["
+                     "{\"id\":1001,\"name\":\"测试歌曲甲\",\"ar\":[{\"id\":7,\"name\":\"歌手A\"}],\"dt\":123456,\"fee\":1},"
+                     "{\"id\":1002,\"name\":\"Test B\",\"artists\":[{\"id\":8,\"name\":\"Someone\"}],\"dt\":0,"
+                     "\"fee\":0,\"alia\":[\"别名\"]},{\"name\":\"没有 id\"}],\"recommendSongs\":[{\"id\":2001}]}}";
+    /* 形态照 2026-11-30 板上探测: data.dailySongs[] 每首与歌曲详情的 songs[] 相同, 没有 privileges[] */
+    CHECK(ncm_resp_daily_songs(ok, out, 4, &n, &skipped) == NCM_RESP_OK, "每日推荐: 解析成功");
+    CHECK(n == 2 && skipped == 1, "两首有 id 的 + 一首没有 id 的计入 skipped");
+    CHECK(out[0].id == 1001 && out[1].id == 1002, "按顺序");
+    CHECK_STR(out[0].name, "测试歌曲甲", "歌名");
+    CHECK_STR(out[0].artist, "歌手A", "ar[0].name");
+    CHECK(out[0].duration_ms == 123456 && out[0].fee == 1, "时长与 fee");
+    CHECK_STR(out[1].artist, "Someone", "老形态 artists[] 也认");
+    CHECK(out[1].duration_ms == 0 && out[1].fee == 0, "没有 dt");
+    CHECK(!out[0].priv_known && !out[1].priv_known, "每日推荐不带可播性: priv_known 为假");
+    CHECK(ncm_resp_daily_songs("{\"code\":200,\"data\":{\"dailySongs\":[]}}", out, 4, &n, &skipped) == NCM_RESP_OK && n == 0,
+          "空数组");
+    CHECK(ncm_resp_daily_songs("{\"code\":301,\"data\":{}}", out, 4, &n, &skipped) == NCM_RESP_BAD_SHAPE, "code 301");
+    CHECK(ncm_resp_daily_songs("{\"code\":200,\"dailySongs\":[]}", out, 4, &n, &skipped) == NCM_RESP_BAD_SHAPE,
+          "数组不在 data 下");
+    CHECK(ncm_resp_daily_songs("not json", out, 4, &n, &skipped) == NCM_RESP_BAD_JSON, "坏 JSON");
+    n = 0; skipped = 0;
+    CHECK(ncm_resp_daily_songs(ok, out, 1, &n, &skipped) == NCM_RESP_OK && n == 1 && skipped == 2, "放不下: 数出来但不输出");
+    /* 歌曲详情那条路没有被改坏: privileges 仍然生效 */
+    const char *detail = "{\"code\":200,\"songs\":[{\"id\":5,\"name\":\"S\",\"ar\":[],\"dt\":1}],"
+                         "\"privileges\":[{\"id\":5,\"st\":0,\"pl\":128000}]}";
+    CHECK(ncm_resp_songs_detail(detail, out, 4, &n, &skipped) == NCM_RESP_OK && n == 1 && out[0].priv_known && out[0].playable,
+          "歌曲详情: 可播性照旧");
+}
+
+static void test_lyric(void)
+{
+    ncm_lyric_resp_t r;
+    const char *ok = "{\"sgc\":false,\"sfy\":false,\"qfy\":false,\"lrc\":{\"version\":1,\"lyric\":\"[00:01.00]第一句\\n\"},"
+                     "\"klyric\":{\"version\":0,\"lyric\":\"\"},\"tlyric\":{\"version\":1,\"lyric\":\"[00:01.00]Line one\\n\"},\"code\":200}";
+    CHECK(ncm_resp_lyric(ok, &r) == NCM_RESP_OK && r.has_lyric && !r.no_lyric, "歌词: 有正文");
+    CHECK(r.lrc != NULL && strcmp(r.lrc, "[00:01.00]第一句\n") == 0, "原文原样");
+    CHECK(r.trans != NULL && strcmp(r.trans, "[00:01.00]Line one\n") == 0, "外文翻译单独给");
+    ncm_lyric_resp_free(&r);
+    CHECK(r.lrc == NULL && r.trans == NULL && !r.has_lyric, "释放后清空");
+    CHECK(ncm_resp_lyric("{\"code\":200,\"nolyric\":true,\"lrc\":{\"version\":0,\"lyric\":\"\"}}", &r) == NCM_RESP_OK &&
+          r.no_lyric && !r.has_lyric && r.lrc == NULL, "纯音乐: nolyric");
+    ncm_lyric_resp_free(&r);
+    CHECK(ncm_resp_lyric("{\"code\":200,\"uncollected\":true}", &r) == NCM_RESP_OK && r.no_lyric, "uncollected 也算没有");
+    ncm_lyric_resp_free(&r);
+    CHECK(ncm_resp_lyric("{\"code\":200,\"lrc\":{\"lyric\":\"\"}}", &r) == NCM_RESP_OK && r.no_lyric && r.trans == NULL,
+          "正文是空串: 当没有歌词, 翻译缺失不报错");
+    ncm_lyric_resp_free(&r);
+    CHECK(ncm_resp_lyric("{\"code\":301,\"lrc\":{\"lyric\":\"x\"}}", &r) == NCM_RESP_BAD_SHAPE && r.lrc == NULL,
+          "code 301: 失败且不留分配");
+    CHECK(ncm_resp_lyric("{bad", &r) == NCM_RESP_BAD_JSON, "坏 JSON");
+    ncm_lyric_resp_free(NULL);                           /* 可空 */
+
+    ncm_lyric_line_t ln[12];
+    size_t n = 0;
+    bool timed = true;
+    const char *lrc = "[ti:测试]\r\n[ar:某人]\r\n[offset:0]\r\n[00:01.00]第一句\r\n[00:03.50]  第二句  \r\n[00:07]第三句\r\n"
+                      "[00:10.00]\r\n[00:12.25][00:20.00]重复句\r\n";
+    CHECK(ncm_resp_lrc_parse(lrc, ln, 12, &n, &timed) == NCM_RESP_OK && timed && n == 5, "带时间戳: 5 行(元数据与只有时间的行丢掉)");
+    CHECK(n == 5 && ln[0].time_ms == 1000 && ln[1].time_ms == 3500 && ln[2].time_ms == 7000, "时间: 毫秒 / 厘秒 / 没有小数");
+    CHECK(n == 5 && strcmp(ln[1].text, "第二句") == 0, "去掉首尾空白");
+    CHECK(n == 5 && ln[3].time_ms == 12250 && ln[4].time_ms == 20000 && strcmp(ln[3].text, "重复句") == 0 &&
+          strcmp(ln[4].text, "重复句") == 0, "一行两个时间标签: 拆成两行");
+    CHECK(ncm_resp_lrc_parse("[offset:+500]\n[00:01.00]甲\n", ln, 12, &n, &timed) == NCM_RESP_OK && n == 1 && ln[0].time_ms == 1500,
+          "offset 为正: 提前");
+    CHECK(ncm_resp_lrc_parse("[offset:-2000]\n[00:01.00]甲\n", ln, 12, &n, &timed) == NCM_RESP_OK && n == 1 && ln[0].time_ms == 0,
+          "offset 为负: 不早于 0");
+    CHECK(ncm_resp_lrc_parse("[00:05.00]后\n[00:01.00]先\n[00:05.00]后二\n", ln, 12, &n, &timed) == NCM_RESP_OK && n == 3 &&
+          strcmp(ln[0].text, "先") == 0 && strcmp(ln[1].text, "后") == 0 && strcmp(ln[2].text, "后二") == 0,
+          "乱序: 按时间排, 同一时刻保持先后");
+    CHECK(ncm_resp_lrc_parse("[00:01:50]冒号厘秒\n[00:02.345]三位小数\n[00:03.5]一位小数\n", ln, 12, &n, &timed) == NCM_RESP_OK &&
+          n == 3 && ln[0].time_ms == 1500 && ln[1].time_ms == 2345 && ln[2].time_ms == 3500, "三种小数写法");
+    CHECK(ncm_resp_lrc_parse("第一行\n\n   \n 第二行 \t\n", ln, 12, &n, &timed) == NCM_RESP_OK && !timed && n == 2 &&
+          ln[0].time_ms == 0 && strcmp(ln[0].text, "第一行") == 0 && strcmp(ln[1].text, "第二行") == 0,
+          "没有时间戳: 每个文字行算一行, 空白行丢掉");
+    CHECK(ncm_resp_lrc_parse("开场白\n[00:01.00]正文\n", ln, 12, &n, &timed) == NCM_RESP_OK && timed && n == 1 &&
+          strcmp(ln[0].text, "正文") == 0, "混合: 只认有时间戳的行");
+    CHECK(ncm_resp_lrc_parse("[00:99.99]超过一分钟也按数学算\n", ln, 12, &n, &timed) == NCM_RESP_OK && n == 1 && ln[0].time_ms == 99990,
+          "秒数不校验");
+    CHECK(ncm_resp_lrc_parse("[xx:yy.zz]看着像元数据的一行\n", ln, 12, &n, &timed) == NCM_RESP_OK && !timed && n == 0,
+          "\"[名字:值]\" 形态的行当元数据丢掉");
+    CHECK(ncm_resp_lrc_parse("[00:01.00]正文\n[开头]不是时间标签也不是元数据\n", ln, 12, &n, &timed) == NCM_RESP_OK && timed && n == 1,
+          "带时间戳的文件里, 认不出的方括号行也丢");
+    CHECK(ncm_resp_lrc_parse("", ln, 12, &n, &timed) == NCM_RESP_OK && n == 0, "空串");
+    CHECK(ncm_resp_lrc_parse(NULL, ln, 12, &n, &timed) == NCM_RESP_OK && n == 0, "NULL");
+    n = 99;
+    CHECK(ncm_resp_lrc_parse("[00:01.00]一\n[00:02.00]二\n[00:03.00]三\n", ln, 2, &n, &timed) == NCM_RESP_OK && n == 2, "放不下: 多的丢掉");
+    /* 超长的一行: 按字符边界截断, 不留下半个字 */
+    char longlrc[600];
+    snprintf(longlrc, sizeof(longlrc), "[00:01.00]%s", "很长的一句歌词被重复了很多次用来测试截断是不是按字符边界进行的不会把一个汉字切成两半"
+              "很长的一句歌词被重复了很多次用来测试截断是不是按字符边界进行的不会把一个汉字切成两半");
+    CHECK(ncm_resp_lrc_parse(longlrc, ln, 12, &n, &timed) == NCM_RESP_OK && n == 1 && strlen(ln[0].text) < sizeof(ln[0].text) &&
+          strlen(ln[0].text) % 3 == 0, "超长的行: 截断在字符边界上(全是 3 字节的汉字)");
+    CHECK(ncm_resp_lrc_parse("[00:01.00]甲", ln, 12, &n, &timed) == NCM_RESP_OK && n == 1, "最后一行没有换行");
+}
+
 int main(void)
 {
     int n = 0;
@@ -1009,6 +1109,8 @@ int main(void)
     printf("  M3 JSON 形态\n");    test_m3_shape();      n++;
     printf("  M3 喜欢列表\n");      test_m3_like_ids();   n++;
     printf("  请求侧的小规则\n");  test_request_rules(); n++;
+    printf("  每日推荐歌曲\n");    test_daily_songs();   n++;
+    printf("  歌词\n");            test_lyric();         n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

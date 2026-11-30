@@ -43,6 +43,8 @@ enum {
     /* 歌单 / 播放(M3) */
     CUBE_EVT_LIBRARY,           /* "我喜欢的音乐"歌单的载入状态, payload: cube_library_evt_t */
     CUBE_EVT_PLAYER,            /* 播放器状态, payload: cube_player_evt_t */
+    /* 歌词(2026-11-30 界面重新设计; app_ncm 发) */
+    CUBE_EVT_LYRIC,             /* 某一首歌的歌词有了结论, payload: cube_lyric_evt_t */
     /* 后续里程碑在此末尾追加 */
 };
 
@@ -71,13 +73,30 @@ typedef enum {
     CUBE_LIB_READY,             /* 载入完成, 可以显示了 */
     CUBE_LIB_EMPTY,             /* "喜欢的音乐"里一首歌都没有 */
     CUBE_LIB_ERROR,             /* 载入失败(网络 / 接口 / 登录态) —— 稍后自动重试 */
+    CUBE_LIB_UNAVAILABLE,       /* 这个歌单源的数据还没有接上(接口没有验证通过 / 还没有做) —— 不会自己好, 界面显示"暂不可用" */
 } cube_lib_state_t;
 
 typedef struct {
+    uint8_t  source;            /* 哪个歌单源(数值同 app_ncm 的 ncm_source_t: 0 每日推荐 / 2 我喜欢的音乐; 2026-11-30 加) */
     uint8_t  state;             /* cube_lib_state_t */
     uint32_t count;             /* 已经可以用的歌曲数(LOADING 时是进度, READY 时是全部) */
     uint32_t total;             /* 歌单里的歌曲数 */
 } cube_library_evt_t;
+
+/* 歌词的状态(CUBE_EVT_LYRIC payload; app_ncm 发)。数值与界面契约的 ui_lyric_state_t 一致(装配层有编译期核对) */
+typedef enum {
+    CUBE_LYRIC_IDLE = 0,        /* 没有歌词可说(没在播) */
+    CUBE_LYRIC_LOADING,         /* 正在向服务器取这一首的歌词 */
+    CUBE_LYRIC_READY,           /* 有带时间戳的歌词: 可以跟着进度滚动 */
+    CUBE_LYRIC_UNSYNCED,        /* 有歌词但没有时间戳: 只能整段显示 */
+    CUBE_LYRIC_NONE,            /* 没有歌词(纯音乐), 或者没取到 */
+} cube_lyric_state_t;
+
+typedef struct {
+    uint8_t  state;             /* cube_lyric_state_t */
+    uint64_t song_id;           /* 这份结论属于哪一首 */
+    uint16_t line_count;        /* 歌词行数(READY / UNSYNCED) */
+} cube_lyric_evt_t;
 
 /* 播放器状态(CUBE_EVT_PLAYER payload; app_player 发) */
 typedef enum {

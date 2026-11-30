@@ -1,5 +1,5 @@
 /*
- * ncm_lib_api.h —— 网易云的歌单接口: 用户歌单列表、歌单的全部歌曲 id、歌曲详情(分批)、取播放地址、
+ * ncm_lib_api.h —— 网易云的歌单接口: 用户歌单列表、歌单的全部歌曲 id、歌曲详情(分批)、每日推荐、取播放地址、歌词、
  * "喜欢的歌曲"列表(组件私有: 只在 app_ncm 内用; 2026-11-29 架构重构批次 C 从 app_ncm.c 拆出)
  *
  * 接口口径照 api-enhanced 的 module_user_playlist / playlist_detail / song_detail / song_url
@@ -31,6 +31,8 @@ extern "C" {
 #define NCM_URL_BR          320000      /* 取播放地址要的码率: 999000 给 VIP 账号的是 FLAC, 播放器只解 MP3 */
 #define NCM_LIB_RESP_MAX    (4 * 1024 * 1024)
 #define NCM_LIB_SONG_MAX    10000       /* 最多载入多少首(歌单再大也只取这些) */
+#define NCM_LYRIC_RESP_MAX  (64 * 1024)  /* 歌词响应的上限(实测 4KB, 带翻译的长歌也就十几 KB) */
+#define NCM_HOT_PLAYLIST_ID 3778678ULL  /* 网易云"热歌榜"的歌单 id(榜单就是一个歌单; 2026-11-30 板上探测) */
 
 #define NCM_PATH_PLAYLISTS   "/api/user/playlist"
 #define NCM_PATH_PLAYLISTS_W "/weapi/user/playlist"
@@ -42,6 +44,11 @@ extern "C" {
 #define NCM_PATH_SONGURL_W   "/weapi/song/enhance/player/url"
 #define NCM_PATH_LIKELIST     "/api/song/like/get"
 #define NCM_PATH_LIKELIST_W   "/weapi/song/like/get"
+/* 2026-11-30 界面重新设计新增: 口径照 api-enhanced 的 recommend_songs / lyric, 真机验证见 ncm_probe.c 的 7 / 8 两步 */
+#define NCM_PATH_RECOMMEND    "/api/v3/discovery/recommend/songs"
+#define NCM_PATH_RECOMMEND_W  "/weapi/v3/discovery/recommend/songs"
+#define NCM_PATH_LYRIC        "/api/song/lyric"
+#define NCM_PATH_LYRIC_W      "/weapi/song/lyric"
 
 /* 取"喜欢的音乐"歌单: 用户歌单列表里 specialType == 5 的那个。响应大小看用户有几个歌单
  * (2026-11-28 板上实测 44 个歌单 91KB; limit 参数服务器不理) */
@@ -69,6 +76,14 @@ esp_err_t ncm_api_detail_bodies(const uint64_t *ids, size_t n, char **json_body,
  * out->ok; ESP_ERR_* 是请求本身失败(网络)。地址已剥离 query */
 esp_err_t ncm_api_song_url(uint64_t song_id, const char *cookie, ncm_song_url_t *out);
 
+/* 每日推荐歌曲(2026-11-30 板上实测: 30 首, 约 70KB, weapi)。可播性不知道(响应不带 privileges) */
+esp_err_t ncm_api_daily_songs(const char *cookie, ncm_song_info_t *out, size_t max,
+                              size_t *count, size_t *skipped);
+
+/* 一首歌的歌词。ESP_OK = 问到了结论(有没有歌词看 out->no_lyric / out->has_lyric)。*out 里的正文是 malloc 的,
+ * 用 ncm_lyric_resp_free 释放 */
+esp_err_t ncm_api_lyric(uint64_t song_id, const char *cookie, ncm_lyric_resp_t *out);
+
 /* ---- 探测用(CLI `ncm probe`): 每个接口上次成功的发法 ---- */
 typedef enum {
     NCM_API_PLAYLIST = 0,      /* user/playlist:            api-enhanced 用 weapi */
@@ -76,6 +91,8 @@ typedef enum {
     NCM_API_DETAIL,            /* v3/song/detail:           api-enhanced 用 weapi */
     NCM_API_URL,               /* song/enhance/player/url:  默认(明文) */
     NCM_API_LIKELIST,          /* song/like/get:            默认(明文) */
+    NCM_API_RECOMMEND,         /* v3/discovery/recommend/songs: api-enhanced 用 weapi */
+    NCM_API_LYRIC,             /* song/lyric:               api-enhanced 没指定(默认 weapi) */
 } ncm_api_kind_t;
 
 ncm_transport_t ncm_api_transport(ncm_api_kind_t kind);

@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <esp_err.h>
+#include "ncm_library.h"           /* ncm_source_t: 在哪个歌单源里播 */
 
 #include "pod_events.h"      /* 事件号与事件类型(词汇表); 总线 API 见 cube_event_bus.h */
 
@@ -27,8 +28,10 @@ extern "C" {
 /* 创建播放器任务和它的混音器音源(要在 audio_mixer_start 之后调) */
 esp_err_t app_player_start(void);
 
-/* 从歌单的第 index 首开始播(正在播就切过去)。歌单没载入好 / 序号越界返回错误 */
+/* 从"我喜欢的音乐"的第 index 首开始播(正在播就切过去)。歌单没载入好 / 序号越界返回错误 */
 esp_err_t app_player_play(int32_t index);
+/* 从某个歌单源(ncm_source_t)的第 index 首开始播; 之后的上一首 / 下一首都在这个源里走(2026-11-30) */
+esp_err_t app_player_play_ex(ncm_source_t src, int32_t index);
 /* 播放中 → 暂停; 暂停中 → 续播; 其他状态不做任何事 */
 void app_player_toggle(void);
 void app_player_next(void);        /* 下一首(列表循环); 没在播不做任何事 */
@@ -36,7 +39,8 @@ void app_player_prev(void);        /* 上一首: 这首播了超过 3 秒回到�
 void app_player_stop(void);        /* 停止 */
 
 cube_player_state_t app_player_state(void);
-int32_t app_player_index(void);    /* 当前这首的序号; 没在播 = -1 */
+ncm_source_t app_player_source(void);   /* 当前这首在哪个歌单源里 */
+int32_t app_player_index(void);    /* 当前这首的序号(在 app_player_source() 那个源里); 没在播 = -1 */
 uint32_t app_player_position_ms(void);   /* 当前这首播到第几毫秒(暂停时也准; 没在播 = 0) */
 uint32_t app_player_duration_ms(void);   /* 当前这首多长(来自歌曲详情; 没在播 / 不知道 = 0) */
 unsigned app_player_stack_high_water(void);   /* 播放器任务的栈高水位(没动过 = 0xFFFFFFFF) */

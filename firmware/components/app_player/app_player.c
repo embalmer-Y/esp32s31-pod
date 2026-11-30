@@ -188,9 +188,27 @@ int64_t now_us(void)
 
 /* ==================== 命令 ==================== */
 
+uint8_t s_lib_src = NCM_SRC_LIKED;     /* 当前这首歌在哪个歌单源里(见 player_internal.h) */
+
+/* ---- 当前播放的歌单源里的歌(都按 s_lib_src 取) ---- */
 uint32_t lib_count(void)
 {
-    return (uint32_t)app_ncm_lib_count();
+    return (uint32_t)app_ncm_src_count((ncm_source_t)s_lib_src);
+}
+
+cube_lib_state_t lib_state(void)
+{
+    return app_ncm_src_state((ncm_source_t)s_lib_src);
+}
+
+const ncm_song_info_t *lib_song(size_t index)
+{
+    return app_ncm_src_song((ncm_source_t)s_lib_src, index);
+}
+
+void lib_mark_unplayable(size_t index)
+{
+    app_ncm_src_mark_unplayable((ncm_source_t)s_lib_src, index);
 }
 
 /* 办一条命令。暂停 / 续播就地办; 其余的告诉调用方"换歌"还是"停" */
@@ -200,6 +218,7 @@ static pl_act_t apply_cmd(const pl_qmsg_t *m, int32_t *next_index)
     case PL_CMD_STOP:
         return PLACT_STOP;
     case PL_CMD_PLAY:
+        s_lib_src = m->src;                      /* 从哪个歌单源开始播: 之后的上一首 / 下一首都在它里面走 */
         *next_index = m->index;
         return PLACT_SWITCH;
     case PL_CMD_NEXT:
@@ -459,9 +478,9 @@ static void play_from(int32_t index)
     int32_t cur = index;
     int32_t next_index = -1;
     pl_act_t act = PLACT_NONE;
-    while (app_ncm_lib_state() == CUBE_LIB_READY || app_ncm_lib_state() == CUBE_LIB_LOADING) {
+    while (lib_state() == CUBE_LIB_READY || lib_state() == CUBE_LIB_LOADING) {
         if ((uint32_t)cur >= lib_count()) break;
-        const ncm_song_info_t *info = app_ncm_lib_song((size_t)cur);
+        const ncm_song_info_t *info = lib_song((size_t)cur);
         if (info == NULL) break;
         s_want_pause = false;
         s_paused = false;
@@ -485,7 +504,7 @@ static void play_from(int32_t index)
         }
         if (!player_url_usable(&r.url)) {
             /* 播不了: 置灰、跳下一首并提示(DESIGN.md §5.4: 不绕过 VIP / 版权限制) */
-            app_ncm_lib_mark_unplayable((size_t)cur);
+            lib_mark_unplayable((size_t)cur);
             s_skips++;
             ESP_LOGW(TAG, "#%" PRId32 " not playable: code %d, type %s", cur, r.url.code, r.url.type);
             if (player_skip_limit_reached(s_skips)) {
@@ -544,12 +563,14 @@ static void player_task(void *arg)
     }
 }
 
-/* 歌单没了(退出登录 / 载入失败 / 空歌单): 停。(载入中的进度事件不管: 那时已经到的歌可以播) */
+/* 歌单没了(退出登录 / 载入失败 / 空歌单): 停。(载入中的进度事件不管: 那时已经到的歌可以播)。
+ * 只看当前播放的那个源: 别的源(每日推荐)载入失败不该把正在播的"我喜欢的音乐"停掉 */
 static void player_evt(cube_evt_id_t id, const void *data, size_t len, void *ctx)
 {
     (void)ctx;
     if (id != CUBE_EVT_LIBRARY || data == NULL || len != sizeof(cube_library_evt_t)) return;
     const cube_library_evt_t *e = data;
+    if (e->source != s_lib_src) return;
     if ((e->state == CUBE_LIB_NONE || e->state == CUBE_LIB_ERROR || e->state == CUBE_LIB_EMPTY) &&
         s_snap.state != CUBE_PLAYER_IDLE) {
         pl_qmsg_t m = { .cmd = PL_CMD_STOP };
@@ -594,9 +615,20 @@ static esp_err_t send_cmd(uint8_t cmd, int32_t index)
 
 esp_err_t app_player_play(int32_t index)
 {
-    if (s_task == NULL) return ESP_ERR_INVALID_STATE;
-    if (index < 0 || (uint32_t)index >= app_ncm_lib_count()) return ESP_ERR_INVALID_ARG;
-    return send_cmd(PL_CMD_PLAY, index);
+    return app_player_play_ex(NCM_SRC_LIKED, index);
+}
+
+esp_err_t app_player_play_ex(ncm_source_t src, int32_t index)
+{
+    if (s_task == NULL || s_q == NULL) return ESP_ERR_INVALID_STATE;
+    if (src >= NCM_SRC_COUNT || index < 0 || (uint32_t)index >= app_ncm_src_count(src)) return ESP_ERR_INVALID_ARG;
+    pl_qmsg_t m = { .cmd = PL_CMD_PLAY, .src = (uint8_t)src, .index = index };
+    return (xQueueSend(s_q, &m, 0) == pdTRUE) ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+ncm_source_t app_player_source(void)
+{
+    return (ncm_source_t)s_lib_src;
 }
 
 void app_player_toggle(void)
