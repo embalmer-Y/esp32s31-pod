@@ -18,6 +18,8 @@
 | NeteaseCloudMusicApiEnhanced/api-enhanced | MIT | `ncm_weapi.c`（其 `weapi()` 的 C 移植）；接口口径参考 | §4 |
 | Noto Sans CJK | SIL OFL 1.1 | 中文字库 `ui_font_cjk18.c` 的渲染来源 | §8 |
 | Project Nayuki, QR Code generator library | MIT | 二维码编码器 `components/qrcodegen/`（原样拷贝；M1 引入） | §10 |
+| Lucide 1.84.0 | ISC | 界面线宽（镂空）图标位图 `ui_img_icons.c` 的渲染来源（子集字体 `tools/icons/lucide/`；2026-12-01 引入） | §11 |
+| Phosphor Icons 2.1.2 | MIT | 界面实心图标位图 `ui_img_icons.c` 的渲染来源（子集字体 `tools/icons/phosphor/`；2026-12-01 引入） | §11 |
 
 **结论（2026-11-28）：没有发现不能搬的内容。** 有五处需要履行署名义务，均已落实：
 MIT（api-enhanced、cJSON、LVGL、qrcodegen）、Apache-2.0（CST820 驱动保留文件头与 `license.txt`）、
@@ -197,10 +199,11 @@ esp-cube 的如实补记（2026-11-28）：从原厂固件读出序列**之后**
 - **2026-11-28（M3）扩大**：加上 GB2312 第 1 区（符号）、第 2 区（数码）、第 4 / 5 区（平 / 片假名）、第 6 区（希腊）、
   第 7 区（西里尔），外加 `ー・〜°`、半角假名（U+FF61 ~ U+FF9F）和 `♪♫♬♩♥♡▶◀‖`。现在 7391 字符，位图 2181KB。
   字体和脚本没变，只是字符范围变大（脚本默认开，`--no-extra-rows` 回到原来的范围）。
+- **2026-11-30 更换**（用户要求"语言最多的同时占用内存较小的"，选型依据见 `docs/字库调研.md`）：位深 8 → **4 位/像素**；字符集扩到汉字全集（CJK 统一表意文字 + 扩展 A）、谚文、拉丁扩展、全角等，**41,282 字符**，字库 6.93MB（位图 6,182,665 字节放在 `ui_font_cjk18.bin`，由 `ui_font_cjk18.S` 用 `.incbin` 嵌进镜像；`.c` 里只剩描述表与码点表）。**字体和许可没变**，仍是同一个 Noto Sans CJK SC；渲染脚本加了 `--bpp` / `--charset` / `--bin` 三个选项。**全机只有 18px 这一张字号**（用户定了不做 24px）。
 
 - 位图字库文件里原先没有写字体出处（esp-cube 的遗留待办）。**esp-pod 已补**：
   - 字库 `.c` 文件头加了"由 Noto Sans CJK（SIL Open Font License 1.1）渲染生成"的声明；
-  - `tools/gen_lv_font.py` 的输出头部也会写出处声明（以后生成 24px 子集时自动带上）。
+  - `tools/gen_lv_font.py` 的输出头部也会写出处声明（以后生成别的字号时自动带上）。
 - 位图字库算不算字体的衍生作品有不同理解；稳妥做法是声明出处（DESIGN.md §7.8）。
 - **核实记录（2026-11-28）**：用改过的 `tools/gen_lv_font.py`（系统 python3 + Pillow 12.1.1）
   以同一字体重新生成 18px 全量字库，与仓库里的文件**逐字节一致**（从 `#include "lvgl.h"` 起
@@ -209,7 +212,7 @@ esp-cube 的如实补记（2026-11-28）：从原厂固件读出序列**之后**
 - **扩大范围的核实记录（2026-11-28，M3）**：先用脚本原样重新生成，与仓库里的版本逐字节一致（忽略注释）；扩大范围后
   用脚本逐个码位比对 —— **原有 6886 个字形的位图和度量零改动**，新增 505 个；新增的符号先用 Pillow 逐个核对在
   Noto Sans CJK 里**真有字形**（`⏸ ⏭ ▮ ▯ ❤` 在这个字体里是空框，没有收）。
-- 以后要生成 24px 常用字子集（DESIGN.md §3.1）或 14px 中文字库时，仍用 Noto Sans CJK；**换别的字体前先核实
+- 以后要生成别的字号时（24px 子集 **不做了**，用户 2026-11-30 定；14px 中文字库也没有），仍用 Noto Sans CJK；**换别的字体前先核实
   其许可允许嵌入与再分发**。
 
 ## 9. 以后引入第三方内容时的规矩（从用户指令与 DESIGN.md §7.7-7.8 带来）
@@ -244,3 +247,23 @@ esp-cube 的如实补记（2026-11-28）：从原厂固件读出序列**之后**
   （OpenCV 漏检的 2 张 zxing 读得出来，是 OpenCV 的问题）。覆盖配网页地址（18 字节，版本 2）和 1~64
   字节 key 的登录地址（37~100 字节，版本 2~5）。
 
+
+## 11. 图标位图 `ui_img_icons.c`（Lucide 1.84.0 ISC + Phosphor Icons 2.1.2 MIT）
+
+用户 2026-12-01: "我们整体的UI图标样式可以直接在网上下载现成的"。比较了 Lucide / Phosphor / Tabler / Remix 四套
+（都下载到仓库外的独立目录渲染成对比图看过）。当天的分工定成: **线宽（镂空）的图标用 Lucide, 实心的用 Phosphor**
+（用户看了对比图: "candidates.png中的镂空简约图标我觉得就挺好的"; Lucide 没有实心版, 红心 / 柱状图保留 Phosphor 的实心）。
+两套都可以从 npm registry 取（`lucide-static@1.84.0`、`@phosphor-icons/web@2.1.2` 的 tarball）, 下载于 2026-12-01。
+
+- **进了仓库的东西**（`tools/icons/`）:
+  - `lucide/Lucide.subset.ttf`（1,808 字节）: skip-back / skip-forward / play / pause / chevron-right 五个字形;
+    `lucide/LICENSE`: 上游 LICENSE 原文（**ISC**, `Copyright (c) 2026 Lucide Icons and Contributors`）。
+    上游 `font/lucide.ttf` sha256 = `caafe0b9…9d5a2`。子集化前先把 GSUB / GPOS / GDEF 三张表剥掉了（fontTools 解析不了它的 GSUB;
+    图标字体用不到排版特性）—— 这是与上游唯一的差别, 字形轮廓未改。
+  - `phosphor/Phosphor-Fill.subset.ttf`（2,112 字节）: heart / chart-bar / calendar-blank; `phosphor/LICENSE`: 上游 LICENSE 原文
+    （**MIT**, `Copyright (c) 2020-2021 Phosphor Icons`）。上游 `src/fill/Phosphor-Fill.ttf` sha256 = `a53f5d26…2940a`。
+  - `--name-IDs='*'` 保留了字体里的版权与许可记录。
+- **生成的位图**: `firmware/components/app_ui/ui/ui_img_icons.c` / `.h`（`tools/gen_icons.py`, 共 14,096 字节, 全在 flash）。
+- **许可: ISC / MIT**, 都与 AGPL-3.0 兼容。义务是保留版权声明与许可声明: 子集字体的 name 表里保留了, 两份 LICENSE 随字体入库,
+  生成的 `.c` / `.h` 文件头写明出处。
+- **换图标 / 加图标的做法**写在 `tools/gen_icons.py` 头部与 `tools/icons/README.md`; 规矩（`docs/UI交接说明.md` §15）: **界面上的图标不手画, 一律从这两套里取。**
