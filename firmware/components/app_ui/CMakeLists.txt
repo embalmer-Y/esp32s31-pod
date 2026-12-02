@@ -6,7 +6,8 @@
 # 页面: ui_pages.c = 页面管理器 + 三级业务导航 + 手势 + 限时提示; ui_bar.c = 底部三按键栏;
 # ui_page_*.c = 各页面(触摸测试 / 配网 / 联网状态 / 登录 / 推荐主页 / 播放列表 / 单曲播放);
 # ui_qr_draw.c / ui_icons.c / ui_text.c / ui_gesture.c / ui_lyric_sync.c / ui_anim_math.c
-# —— 这些纯 C 模块不依赖 LVGL, 均带宿主测试。ui_model.h 按功能分组(系统 / 网络 / 配网 / 登录 / 歌单 / 播放 / 歌词 / 提示)。
+# —— 这些纯 C 模块不依赖 LVGL, 均带宿主测试。ui_icons.c 现在只剩"正在播放"音柱和大号日期数字;
+# 其余图标是现成的图标位图(ui_img_icons.c, 由 tools/gen_icons.py 从 tools/icons/ 下的子集字体生成: 线宽用 Lucide、实心用 Phosphor, 2026-12-01)。ui_model.h 按功能分组(系统 / 网络 / 配网 / 登录 / 歌单 / 播放 / 歌词 / 提示)。
 # 本组件不依赖任何 L0-L3 组件(check_layers.py 对 app_ui 单独执法)。
 
 # 字库位图: ui/ui_font_cjk18.bin 由 tools/gen_lv_font.py --bin 生成, ui/ui_font_cjk18.S 用 .incbin 把它
@@ -15,9 +16,10 @@
 idf_component_register(
     SRCS "app_ui.c" "ui/ui_pages.c" "ui/ui_bar.c" "ui/ui_qr_draw.c" "ui/ui_page_touch.c"
          "ui/ui_page_prov.c" "ui/ui_page_net.c" "ui/ui_page_login.c" "ui/ui_page_home.c"
-         "ui/ui_page_list.c" "ui/ui_page_player.c" "ui/ui_icons.c" "ui/ui_text.c"
-         "ui/ui_gesture.c" "ui/ui_lyric_sync.c" "ui/ui_anim_math.c" "ui/ui_font_cjk18.c"
-         "ui/ui_font_cjk18.S"
+         "ui/ui_page_list.c" "ui/ui_page_player.c" "ui/ui_icons.c" "ui/ui_dither.c" "ui/ui_text.c"
+         "ui/ui_gesture.c" "ui/ui_lyric_sync.c" "ui/ui_anim_math.c"
+         "ui/ui_font_cjk18.c" "ui/ui_font_cjk18.S"
+         "ui/ui_img_icons.c"
     INCLUDE_DIRS "include" "ui"
     PRIV_REQUIRES espressif__esp_lvgl_port lvgl__lvgl esp_common
 )

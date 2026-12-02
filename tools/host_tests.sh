@@ -66,6 +66,10 @@ echo "== 播放器小图标( app_ui/ui_icons.c, 纯像素 ) =="
 run test_icons /tmp/esp-pod-test_icons -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_icons.c" "$C/app_ui/ui/ui_icons.c"
 
+echo "== 带抖动的竖向渐变( app_ui/ui_dither.c: 16 位色屏上卡片底色不做抖动会是几条色带 ) =="
+run test_dither /tmp/esp-pod-test_dither -I "$C/app_ui/ui" \
+    "$C/app_ui/test/test_dither.c" "$C/app_ui/ui/ui_dither.c"
+
 echo "== 界面文本小工具( app_ui/ui_text.c: 昵称按字符截断、时长格式化 ) =="
 run test_text /tmp/esp-pod-test_text -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_text.c" "$C/app_ui/ui/ui_text.c"
@@ -74,7 +78,7 @@ echo "== 左滑返回手势判定( app_ui/ui_gesture.c ) =="
 run test_ui_gesture /tmp/esp-pod-test_ui_gesture -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_ui_gesture.c" "$C/app_ui/ui/ui_gesture.c"
 
-echo "== 歌词同步与 5 槽映射( app_ui/ui_lyric_sync.c ) =="
+echo "== 歌词同步与 7 槽映射( app_ui/ui_lyric_sync.c ) =="
 run test_ui_lyric_sync /tmp/esp-pod-test_ui_lyric_sync -I "$C/app_ui/ui" \
     "$C/app_ui/test/test_ui_lyric_sync.c" "$C/app_ui/ui/ui_lyric_sync.c"
 

@@ -1,20 +1,11 @@
 /*
- * ui_bar.c —— 列表页与单曲页共用的底部三按键控制栏(说明见 ui_bar.h)
+ * ui_bar.c —— 列表页与单曲页共用的底部三按键控制栏(排布与尺寸见 ui_bar.h)
  */
 #include <string.h>
 
 #include "ui_bar.h"
 #include "ui_pages_internal.h"
-
-#define BAR_SIDE_SZ      48
-#define BAR_MAIN_SZ      56
-#define BAR_SIDE_ICO_PX  24
-#define BAR_MAIN_ICO_PX  26
-#define BAR_PREV_X       130
-#define BAR_MAIN_X       202
-#define BAR_NEXT_X       282
-#define BAR_SIDE_Y       376
-#define BAR_MAIN_Y       372
+#include "ui_img_icons.h"
 
 static void prev_clicked(lv_event_t *e)
 {
@@ -46,22 +37,31 @@ static void next_clicked(lv_event_t *e)
     ui_ctl_next();
 }
 
-static lv_obj_t *make_side_btn(lv_obj_t *parent, int x, int y, ui_icon_t icon, lv_event_cb_t cb)
+/* 圆形按钮的公共外观: 无边框无阴影, 按压时换成 press 底色 */
+static lv_obj_t *make_circle_btn(lv_obj_t *parent, int cx, int cy, int size,
+                                 uint32_t bg, uint32_t press, lv_event_cb_t cb)
 {
     lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_pos(btn, x, y);
-    lv_obj_set_size(btn, BAR_SIDE_SZ, BAR_SIDE_SZ);
+    lv_obj_set_pos(btn, cx - size / 2, cy - size / 2);
+    lv_obj_set_size(btn, size, size);
     lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_MC_PRESS), LV_STATE_PRESSED);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(press), LV_STATE_PRESSED);
     lv_obj_set_style_border_width(btn, 0, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_pad_all(btn, 0, 0);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+    return btn;
+}
 
-    int pad = (BAR_SIDE_SZ - BAR_SIDE_ICO_PX) / 2;
-    (void)ui_util_icon_create(btn, BAR_SIDE_ICO_PX, pad, pad, icon, UI_MC_ICON, UI_MC_BG);
+static lv_obj_t *make_side_btn(lv_obj_t *parent, int cx, int cy, const lv_image_dsc_t *icon,
+                               lv_event_cb_t cb)
+{
+    /* 平时透明, 按下才显出一圈淡底(UI_MC_BG 与页面底色一致, 所以常态看不到圆) */
+    lv_obj_t *btn = make_circle_btn(parent, cx, cy, UI_BAR_SIDE_SZ, UI_MC_BG, UI_MC_ROW_PRESS, cb);
+    lv_obj_t *img = ui_util_img_create(btn, icon, UI_MC_ICON, 0, 0);
+    lv_obj_center(img);
     return btn;
 }
 
@@ -70,26 +70,16 @@ void ui_bar_create(ui_bar_t *bar, lv_obj_t *parent, int y_offset)
     if (bar == NULL || parent == NULL) return;
     memset(bar, 0, sizeof(*bar));
 
-    bar->btn_prev = make_side_btn(parent, BAR_PREV_X, BAR_SIDE_Y + y_offset,
-                                  UI_ICON_PREV, prev_clicked);
-    bar->btn_next = make_side_btn(parent, BAR_NEXT_X, BAR_SIDE_Y + y_offset,
-                                  UI_ICON_NEXT, next_clicked);
+    int cy = UI_BAR_CY + y_offset;
 
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_pos(btn, BAR_MAIN_X, BAR_MAIN_Y + y_offset);
-    lv_obj_set_size(btn, BAR_MAIN_SZ, BAR_MAIN_SZ);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_MC_PRIMARY), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_hex(UI_MC_PRIMARY_P), LV_STATE_PRESSED);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    lv_obj_add_event_cb(btn, toggle_clicked, LV_EVENT_CLICKED, NULL);
+    bar->btn_prev = make_side_btn(parent, UI_BAR_SIDE_CX, cy, &ui_img_skip_back, prev_clicked);
+    bar->btn_next = make_side_btn(parent, UI_SCREEN_W - UI_BAR_SIDE_CX, cy, &ui_img_skip_forward,
+                                  next_clicked);
 
-    int mpad = (BAR_MAIN_SZ - BAR_MAIN_ICO_PX) / 2;
-    bar->ico_toggle = ui_util_icon_create(btn, BAR_MAIN_ICO_PX, mpad, mpad,
-                                          UI_ICON_PLAY, UI_MC_WHITE, UI_MC_PRIMARY);
+    lv_obj_t *btn = make_circle_btn(parent, UI_SCREEN_CX, cy, UI_BAR_MAIN_SZ,
+                                    UI_MC_PRIMARY, UI_MC_PRIMARY_P, toggle_clicked);
+    bar->ico_toggle = ui_util_img_create(btn, &ui_img_play, UI_MC_WHITE, 0, 0);
+    lv_obj_center(bar->ico_toggle);
     bar->btn_toggle = btn;
     bar->c_show_pause = false;
 }
@@ -100,7 +90,5 @@ void ui_bar_refresh(ui_bar_t *bar, ui_player_state_t state)
     bool show_pause = (state == UI_PLAYER_PLAYING);
     if (show_pause == bar->c_show_pause) return;
     bar->c_show_pause = show_pause;
-    ui_util_icon_redraw(bar->ico_toggle, BAR_MAIN_ICO_PX,
-                        show_pause ? UI_ICON_PAUSE : UI_ICON_PLAY,
-                        UI_MC_WHITE, UI_MC_PRIMARY);
+    ui_util_img_set_src(bar->ico_toggle, show_pause ? &ui_img_pause : &ui_img_play);
 }

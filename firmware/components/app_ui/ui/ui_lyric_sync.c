@@ -1,5 +1,5 @@
 /*
- * ui_lyric_sync.c —— 歌词时间戳匹配与 5 行窗口映射(纯 C, 不依赖 LVGL; 说明见 ui_lyric_sync.h)
+ * ui_lyric_sync.c —— 歌词时间戳匹配与 7 行窗口映射(纯 C, 不依赖 LVGL; 说明见 ui_lyric_sync.h)
  */
 #include <stddef.h>
 

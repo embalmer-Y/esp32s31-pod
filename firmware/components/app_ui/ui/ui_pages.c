@@ -11,9 +11,9 @@
  * 输入设备自己只发 按下 / 松开 / 点击, **不发"按住移动"**(lv_indev.c 的 send_event), 手势拿不到中间点、永远锁不了方向。
  *
  * 限时提示(ui_hint): 全机共用、同一时刻只有一条, 统一在本管理器里轮询 volume_seq 与 toast_seq。
- *   - 文字提示(播放器的"已跳过"等): 横向胶囊 (80, 276, 300×44), 在列表底栏分隔线上方 6px;
- *   - 音量提示(用户 2026-11-30 定"换到右侧"): 贴着屏幕右缘的竖条 (386, 135, 48×190) —— 上面"音量"和百分比,
- *     下面是从下往上充的竖条。右缘只有约 70 像素宽, 横向的条放不下; 竖条不压住主页的卡片和列表页的行。
+ *   - 文字提示(播放器的"已跳过"等): 横向胶囊 (80, 264, 300×44), 在列表底栏上方;
+ *   - 音量提示(用户 2026-11-30 定"换到右侧", 之后按真机观感改了两次): 右上角的横向小条 (308, 14, 140×36), 右边与卡片对齐 ——
+ *     左边百分比(没有"音量"两个字), 右边 10px 粗、从左往右充的横向轨道。标题那一行的右端在各页都是空的, 不压任何东西。
  */
 #include "ui_pages.h"
 
@@ -138,6 +138,37 @@ void ui_util_icon_redraw(lv_obj_t *canvas, int px, ui_icon_t icon, uint32_t fg, 
     lv_obj_invalidate(canvas);
 }
 
+/* ---- 现成图标(ui_img_icons.h) ----
+ * 位图是 A8(只有透明度)。LVGL 画 A8 图像时把透明度当蒙版、颜色取 draw_dsc 的 recolor, 所以颜色随时可换、
+ * 同一个位图能用在不同底色上(渐变卡片、红圆里、徽章里), 边缘按透明度与底色混合。
+ * image_recolor_opa 必须设成不透明(255), 不能留默认的 0: 默认主题给"按下态"的按钮挂了一条 recolor(35% 黑), 子对象的
+ * 图像会递归继承它; LVGL 合成两者时(9.6 的 image_apply_layer_recolor), 图像自己的 recolor_opa 为 0 就直接用主题那条
+ * —— A8 图像于是整个画成黑色(2026-12-01 上板按住底栏键时看到图标变黑)。设成 255 后两者按"按下变淡 35%"正常叠加 */
+#define UI_IMG_OPA LV_OPA_COVER
+
+void ui_util_img_set_color(lv_obj_t *img, uint32_t color)
+{
+    if (img == NULL) return;
+    lv_obj_set_style_image_recolor(img, lv_color_hex(color), 0);
+    lv_obj_set_style_image_recolor_opa(img, UI_IMG_OPA, 0);
+}
+
+void ui_util_img_set_src(lv_obj_t *img, const lv_image_dsc_t *src)
+{
+    if (img == NULL || src == NULL) return;
+    lv_image_set_src(img, src);
+}
+
+lv_obj_t *ui_util_img_create(lv_obj_t *parent, const lv_image_dsc_t *src, uint32_t color, int x, int y)
+{
+    lv_obj_t *img = lv_image_create(parent);
+    ui_util_set_inert(img);
+    lv_image_set_src(img, src);             /* 尺寸自动等于位图(em 框) */
+    ui_util_img_set_color(img, color);
+    lv_obj_set_pos(img, x, y);
+    return img;
+}
+
 lv_obj_t *ui_util_icon_create(lv_obj_t *parent, int px, int x, int y,
                               ui_icon_t icon, uint32_t fg, uint32_t bg)
 {
@@ -157,6 +188,36 @@ lv_obj_t *ui_util_icon_create(lv_obj_t *parent, int px, int x, int y,
     return c;
 }
 
+void ui_util_digits_redraw(lv_obj_t *canvas, int w, int h,
+                           int value, uint32_t fg, uint32_t bg_top, uint32_t bg_bot)
+{
+    if (canvas == NULL) return;
+    void *buf = lv_obj_get_user_data(canvas);
+    if (buf == NULL) return;
+    ui_digits_draw_grad((uint16_t *)buf, w, h, value,
+                        ui_util_rgb565(fg), ui_util_rgb565(bg_top), ui_util_rgb565(bg_bot));
+    lv_obj_invalidate(canvas);
+}
+
+lv_obj_t *ui_util_digits_create(lv_obj_t *parent, int w, int h, int x, int y,
+                                int value, uint32_t fg, uint32_t bg_top, uint32_t bg_bot)
+{
+    lv_obj_t *c = lv_canvas_create(parent);
+    ui_util_set_inert(c);
+    lv_obj_set_size(c, w, h);
+    lv_obj_set_pos(c, x, y);
+    lv_obj_set_style_border_width(c, 0, 0);
+    lv_obj_set_style_pad_all(c, 0, 0);
+    lv_obj_set_style_radius(c, 0, 0);
+    void *buf = lv_malloc((size_t)w * (size_t)h * sizeof(uint16_t));
+    if (buf != NULL) {
+        lv_canvas_set_buffer(c, buf, w, h, LV_COLOR_FORMAT_RGB565);
+        lv_obj_set_user_data(c, buf);
+        ui_util_digits_redraw(c, w, h, value, fg, bg_top, bg_bot);
+    }
+    return c;
+}
+
 const char *ui_source_title(ui_source_t src)
 {
     switch (src) {
@@ -171,19 +232,28 @@ const char *ui_source_title(ui_source_t src)
 #define HINT_W      300
 #define HINT_H      44
 #define HINT_X      80
-#define HINT_Y      276             /* 文字提示: 距底栏分隔线(y=326)上方 6px; 角点距圆心 174.9 <= 218 */
+#define HINT_Y      264             /* 文字提示: 底栏分隔线在列表页是 y=314(第三轮改版), 提示条底边 308 留 6px; 角点距圆心 169 <= 218(主开发 Agent 2026-11-30 按界面 Agent 的建议上移) */
 #define HINT_MS     2000
 #define HINT_PAD    18              /* 胶囊内左右留白 */
 
-/* 音量提示(竖条, 贴右缘): 圆心 (230,230)、安全半径 218 —— 条的四个角都在安全圆里(最远的角 (434,135) 距圆心 217.6) */
-#define VOL_X       386
-#define VOL_Y       135
-#define VOL_W       48
-#define VOL_H       190
-#define VOL_BAR_W   12
-#define VOL_BAR_H   124
-#define VOL_BAR_Y   60              /* 轨道在条里的位置(下面留着 6px) */
-#define VOL_TEXT_H  27              /* "音量" / 百分比两行(18px 字库的行高) */
+/* 音量提示。沿革: 2026-11-30 第二轮按用户"换到右侧"做成贴右缘的竖条(当时屏幕被当成圆的, 位置按安全圆定);
+ * 深夜用户嫌"太拥挤", 去掉"音量"两个字; 之后用户看真机照片说"内部的音量条太细了, 位置上也感觉有些突兀" ——
+ * 竖条骑在主页上下两张卡的交界处。现在改成右上角的横向小条: 右边与卡片的右边对齐(离屏幕边 12px), 在标题那一行的右端
+ * (主页 / 列表 / 单曲页的标题都是居中的, 那里是空的), 不会骑在任何交界上。左边百分比, 右边 10px 粗的横向轨道。 */
+#define VOL_X       308             /* 右边 448 = 卡片的右边缘 */
+#define VOL_Y       14
+#define VOL_W       140
+#define VOL_H       36
+#define VOL_BAR_W   66
+#define VOL_BAR_H   10
+#define VOL_BAR_X   66
+#define VOL_BAR_Y   ((VOL_H - VOL_BAR_H) / 2)
+#define VOL_TEXT_X  12
+#define VOL_TEXT_W  48
+#define VOL_TEXT_H  27              /* 百分比一行(18px 字库的行高) */
+/* 文字框(27px 行高)本身居中的话数字会偏上: 行框里字形的上方留白比下方少。按板上截屏量的: 那样数字占 y=18..31、中心比胶囊中心高 7px
+ * (用户 2026-11-30: "音量百分比比较偏上"), 所以往下挪 7px(数字占 y=25..38, 中心 31.5 = 胶囊中心) */
+#define VOL_TEXT_Y  (((VOL_H - VOL_TEXT_H) / 2) + 7)
 
 static lv_obj_t *s_hint;            /* 文字提示的横向胶囊 */
 static lv_obj_t *s_hint_label;      /* 文字提示的正文 */
@@ -191,10 +261,10 @@ static bool      s_hint_on;
 static uint32_t  s_hint_at;         /* 开始显示的时刻(lv_tick) */
 static char      c_hint_text[64];
 
-static lv_obj_t *s_vol;             /* 音量提示的竖条 */
+static lv_obj_t *s_vol;             /* 音量提示: 右上角的横向小条 */
 static lv_obj_t *s_vol_pct;         /* 百分比 */
-static lv_obj_t *s_vol_track;       /* 竖条的底 */
-static lv_obj_t *s_vol_fill;        /* 竖条的填充(高度 = 百分比) */
+static lv_obj_t *s_vol_track;       /* 横向轨道的底 */
+static lv_obj_t *s_vol_fill;        /* 轨道的填充(宽度 = 百分比) */
 static int       c_vol_pct = -1;
 
 static lv_obj_t *hint_box(lv_obj_t *parent, int w, int h, uint32_t color)
@@ -222,21 +292,17 @@ static void hint_create(lv_obj_t *parent)
     lv_label_set_long_mode(s_hint_label, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_hidden(s_hint, true);
 
-    /* 音量提示: 右缘的竖条(挂在同一个屏幕对象下, 哪个页面在前台都看得到) */
+    /* 音量提示: 右上角的横向小条(挂在同一个屏幕对象下, 哪个页面在前台都看得到) */
     s_vol = hint_box(parent, VOL_W, VOL_H, 0x333333);
     lv_obj_set_pos(s_vol, VOL_X, VOL_Y);
-    lv_obj_t *title = ui_util_label(s_vol, UI_C_TEXT, "音量");
-    lv_obj_set_pos(title, 0, 6);
-    lv_obj_set_size(title, VOL_W, VOL_TEXT_H);
-    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
     s_vol_pct = ui_util_label(s_vol, UI_C_TEXT, "");
-    lv_obj_set_pos(s_vol_pct, 0, 6 + VOL_TEXT_H);
-    lv_obj_set_size(s_vol_pct, VOL_W, VOL_TEXT_H);
+    lv_obj_set_pos(s_vol_pct, VOL_TEXT_X, VOL_TEXT_Y);
+    lv_obj_set_size(s_vol_pct, VOL_TEXT_W, VOL_TEXT_H);
     lv_obj_set_style_text_align(s_vol_pct, LV_TEXT_ALIGN_CENTER, 0);
     s_vol_track = hint_box(s_vol, VOL_BAR_W, VOL_BAR_H, UI_C_TEXT3);
-    lv_obj_set_pos(s_vol_track, (VOL_W - VOL_BAR_W) / 2, VOL_BAR_Y);
+    lv_obj_set_pos(s_vol_track, VOL_BAR_X, VOL_BAR_Y);
     s_vol_fill = hint_box(s_vol_track, VOL_BAR_W, VOL_BAR_H, UI_C_PRIMARY);
-    lv_obj_align(s_vol_fill, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(s_vol_fill, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_hidden(s_vol, true);
 }
 
@@ -271,7 +337,7 @@ void ui_hint_volume(int percent)
         char buf[8];
         snprintf(buf, sizeof(buf), "%d%%", percent);
         lv_label_set_text(s_vol_pct, buf);
-        lv_obj_set_height(s_vol_fill, (int32_t)VOL_BAR_H * percent / 100);
+        lv_obj_set_width(s_vol_fill, (int32_t)VOL_BAR_W * percent / 100);
         lv_obj_set_hidden(s_vol_fill, percent <= 0);
     }
     lv_obj_set_hidden(s_hint, true);

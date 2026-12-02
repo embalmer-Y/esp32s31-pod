@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
@@ -302,6 +303,24 @@ static void port_evt_cb(cube_evt_id_t id, const void *data, size_t len, void *ct
     }
 }
 
+/* 日期(主页"每日推荐"卡片用): 时间可信才给月 / 日, 否则为 0。
+ * 设备对时(SNTP)得到的是 UTC, 固件里没有设时区, 这里按东八区换算 —— 用户在中国、每日推荐也按北京时间算日;
+ * 这是主开发 Agent 的默认取值, 可改 */
+#define UI_DATE_TZ_OFFSET_SEC (8 * 3600)
+
+static void sys_sync_date(bool time_synced)
+{
+    s_model.sys.month = 0;
+    s_model.sys.day = 0;
+    if (!time_synced) return;
+    time_t local = time(NULL) + UI_DATE_TZ_OFFSET_SEC;
+    struct tm tm;
+    if (gmtime_r(&local, &tm) != NULL) {
+        s_model.sys.month = (uint8_t)(tm.tm_mon + 1);
+        s_model.sys.day = (uint8_t)tm.tm_mday;
+    }
+}
+
 /* ---- 1s 节拍(esp_timer 任务上下文): 轮询没有事件可依赖的状态 ---- */
 static void port_tick_cb(void *arg)
 {
@@ -311,6 +330,7 @@ static void port_tick_cb(void *arg)
         s_model.net.state = UI_NET_CONNECTING;
     }
     s_model.sys.time_synced = app_board_time_synced();
+    sys_sync_date(s_model.sys.time_synced);
 
     /* 登录 / 歌单快照: 上次没抄成(等不到锁)的在这里补 */
     if (s_login_dirty) sync_login(false);
@@ -360,6 +380,7 @@ esp_err_t ui_port_init(void)
     }
     s_model.sys.sd_ok = app_storage_ok();
     s_model.sys.time_synced = app_board_time_synced();
+    sys_sync_date(s_model.sys.time_synced);
 
     esp_err_t err = cube_event_subscribe(port_evt_cb, NULL);
     if (err != ESP_OK) {

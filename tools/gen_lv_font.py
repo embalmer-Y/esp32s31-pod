@@ -11,7 +11,7 @@ gen_lv_font.py —— 用系统 TTF/TTC 生成 LVGL9 fmt_txt 字体(可 1/2/4/8 
 没有 Pillow, 也不要往里装):
     python3 tools/gen_lv_font.py [--size 18] [--name ui_font_cjk18]
     python3 tools/gen_lv_font.py --size 18 --bpp 4 --charset full --bin   # 现在用的这一套
-    python3 tools/gen_lv_font.py --size 24 --name ui_font_cjk24 --no-gb2312-l2   # 24px 常用字子集(DESIGN.md §3.1)
+    (全机只有 18px 这一张字号 —— 用户 2026-11-30 定了不做 24px; 要别的字号用 --size, 字符集与位深按需选)
 
 字符集(2026-11-28 起): 默认在"ASCII + 全 GB2312 汉字区 + 常用符号"之外, 再收 GB2312 的
   第 1 区(★☆▲△→ 等符号)、第 2 区(带圈数字等)、第 4/5 区(平假名 / 片假名)、第 6 区(希腊字母)、
@@ -338,7 +338,7 @@ def main():
     with open(out_h, "w", encoding="utf-8") as f:
         f.write("/*\n * ui_font_cjk.h —— 自生成 CJK 字体(Noto Sans CJK SC, 4 位/像素)\n"
                 " * 生成: python3 tools/gen_lv_font.py --size 18 --name ui_font_cjk18 --charset full --bpp 4 --bin\n"
-                " * 只带 18px 一张(DESIGN.md §3.1: 24px 到时用同一工具生成常用字子集)。\n"
+                " * 全机只有 18px 这一张字号(用户 2026-11-30 定: 不做 24px; 见 DESIGN.md §3.1)。\n"
                 " * 字体: Noto Sans CJK(SIL Open Font License 1.1), 声明见 docs/vendor-licenses.md。\n"
                 " * 覆盖与体积: 见 DESIGN.md §3.1 与 docs/字库调研.md。\n */\n"
                 "#pragma once\n\n"

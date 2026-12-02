@@ -1,10 +1,10 @@
 /*
  * ui_anim_math.h —— 单曲页播放动画的纯整数数学计算(纯 C, 不依赖 LVGL 与 libm, 宿主可测)
  *
- * 依据 docs/界面设计方案-v1.md §5 与 docs/UI交接说明.md §5.2:
- *   - 全帧刷新实测 19~28 fps, 选定 UI_ANIM_FPS = 12 (83ms/帧);
- *   - 默认实现候选 A(极简律动音柱): 7 根细圆角胶囊竖条(宽 10px, 间距 14px, 高 16~112px),
- *     用 64 点整数正弦表双频叠加生成平滑律动; 未来后端若提供 audio_level(1..100) 可直接调制振幅;
+ * 依据 docs/界面设计方案-v1.md §5、docs/UI交接说明.md §5.2 与第五轮 §14.2-4:
+ *   - 全帧刷新实测 19~28 fps, 保持 UI_ANIM_FPS = 12 (83ms/帧) 与 UI_ANIM_STYLE 不变;
+ *   - 候选 A(极简律动音柱)按 460×460 方屏放大至 13 根圆角胶囊竖条(宽 20px, 间距 14px,
+ *     总宽 428px, 置于 436px 动画区内左右各留 4px, 高 20~196px), 用 64 点整数正弦表双频叠加生成平滑律动;
  *   - 退路: UI_ANIM_FPS 设为 0 时走静态音柱高度, 0 次定时刷屏。
  */
 #pragma once
@@ -26,14 +26,16 @@ extern "C" {
 #define UI_ANIM_FPS           12
 #define UI_ANIM_PERIOD_MS     ((UI_ANIM_FPS) > 0 ? (1000 / (UI_ANIM_FPS)) : 0)
 
-/* ---- 候选 A(律动音柱)几何参数: 总宽 7*10 + 6*14 = 154px, 最大高 112px ---- */
-#define UI_ANIM_BAR_COUNT     7
-#define UI_ANIM_BAR_W         10
+/* ---- 候选 A(律动音柱)几何参数: 总宽 13*20 + 12*14 = 428px (<= 436px), 最大高 196px ---- */
+#define UI_ANIM_BAR_COUNT     13
+#define UI_ANIM_BAR_CENTER    6
+#define UI_ANIM_BAR_W         20
 #define UI_ANIM_BAR_GAP       14
-#define UI_ANIM_BAR_MIN_H     16
-#define UI_ANIM_BAR_MAX_H     112
+#define UI_ANIM_BAR_MIN_H     20
+#define UI_ANIM_BAR_MAX_H     196
+#define UI_ANIM_TOTAL_W       (UI_ANIM_BAR_COUNT * UI_ANIM_BAR_W + (UI_ANIM_BAR_COUNT - 1) * UI_ANIM_BAR_GAP)
 
-/* 计算第 frame 帧 7 根音柱的高度(px, 偶数对齐便于垂直居中):
+/* 计算第 frame 帧 13 根音柱的高度(px, 偶数对齐便于垂直居中):
  *   - playing == false: 全部返回 UI_ANIM_BAR_MIN_H(暂停态静止矮条);
  *   - audio_level == 0: 后端未提供实时音量包络, 走全幅伪律动;
  *   - audio_level in [1..100]: 按包络线性调制振幅(30%..100%) */

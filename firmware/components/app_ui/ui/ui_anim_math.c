@@ -17,16 +17,28 @@ static const uint8_t SINE64[64] = {
      37,  46,  56,  67,  79,  90, 103, 115,
 };
 
-/* 7 根音柱的对称包络权重(%, 中间主条最高, 两侧渐弱) */
-static const uint8_t BAR_ENV[UI_ANIM_BAR_COUNT]   = { 54, 74, 90, 100, 90, 74, 54 };
-/* 主频与谐波步进(每帧在 64 点表上前进的格数; 12fps 下周期约 1.8~3.2 秒, 柔和不躁) */
-static const uint8_t BAR_FREQ1[UI_ANIM_BAR_COUNT] = {  2,  3,  2,   3,  2,  3,  2 };
-static const uint8_t BAR_PHASE1[UI_ANIM_BAR_COUNT]= {  0, 11, 23,  35, 47, 57,  7 };
-static const uint8_t BAR_FREQ2[UI_ANIM_BAR_COUNT] = {  3,  5,  4,   5,  4,  5,  3 };
-static const uint8_t BAR_PHASE2[UI_ANIM_BAR_COUNT]= { 19,  3, 39,  13, 51, 29, 43 };
+/* 13 根音柱的对称声谱包络权重(%, 中间主条最高、两侧饱满展开) */
+static const uint8_t BAR_ENV[UI_ANIM_BAR_COUNT] = {
+    52, 62, 72, 82, 90, 96, 100, 96, 90, 82, 72, 62, 52,
+};
+/* 主频与谐波步进(每帧在 64 点表上前进的格数; 12fps 下周期约 1.8~3.2 秒, 柔和有层次) */
+static const uint8_t BAR_FREQ1[UI_ANIM_BAR_COUNT] = {
+     2,  3,  2,  3,  2,  3,   3,  3,  2,  3,  2,  3,  2,
+};
+static const uint8_t BAR_PHASE1[UI_ANIM_BAR_COUNT] = {
+     0,  9, 19, 29, 39, 49,  58, 13, 23, 33, 43, 53,  5,
+};
+static const uint8_t BAR_FREQ2[UI_ANIM_BAR_COUNT] = {
+     3,  4,  5,  4,  5,  4,   5,  4,  5,  4,  5,  4,  3,
+};
+static const uint8_t BAR_PHASE2[UI_ANIM_BAR_COUNT] = {
+    17,  3, 31, 47, 11, 27,  41, 55,  7, 21, 37, 51, 13,
+};
 
-/* 静态保底高度(偶数对齐) */
-static const uint16_t BAR_STATIC[UI_ANIM_BAR_COUNT] = { 34, 58, 82, 104, 82, 58, 34 };
+/* 静态保底高度(偶数对齐, 对称波峰) */
+static const uint16_t BAR_STATIC[UI_ANIM_BAR_COUNT] = {
+    56, 74, 96, 118, 142, 166, 184, 166, 142, 118, 96, 74, 56,
+};
 
 static uint16_t clamp_even_h(uint32_t h)
 {
@@ -59,8 +71,8 @@ void ui_anim_bars_compute(uint32_t frame, bool playing, uint8_t audio_level,
         uint32_t p1 = (frame * BAR_FREQ1[i] + BAR_PHASE1[i]) & 63u;
         uint32_t p2 = (frame * BAR_FREQ2[i] + BAR_PHASE2[i]) & 63u;
         uint32_t wave = ((uint32_t)SINE64[p1] * 2u + (uint32_t)SINE64[p2]) / 3u;  /* 0..255 */
-        /* 加 12% 底噪偏移避免所有条同时贴底 */
-        uint32_t energy = 30u + (wave * 225u) / 255u;                             /* 30..255 */
+        /* 加 14% 底噪偏移避免所有条同时贴底 */
+        uint32_t energy = 36u + (wave * 219u) / 255u;                             /* 36..255 */
         uint32_t add = (span * BAR_ENV[i] * energy * gain) / (100u * 255u * 100u);
         out_h[i] = clamp_even_h((uint32_t)UI_ANIM_BAR_MIN_H + add);
     }

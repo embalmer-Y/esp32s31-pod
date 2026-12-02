@@ -1,5 +1,5 @@
 /*
- * test_ui_lyric_sync.c —— 歌词时间戳匹配与 5 行定槽映射回归(宿主, 自带 main)
+ * test_ui_lyric_sync.c —— 歌词时间戳匹配与 7 行定槽映射回归(宿主, 自带 main)
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -47,36 +47,42 @@ static void test_window_slots(void)
 {
     int s[UI_LYRIC_SLOTS];
 
-    /* 前奏 cur=-1: 槽 3/4 预告第 0/1 句 */
-    ui_lyric_window_slots(-1, 5, s);
-    CHECK(s[0] == -1 && s[1] == -1 && s[2] == -1 && s[3] == 0 && s[4] == 1, "前奏窗口映射");
+    /* 前奏 cur=-1: 槽 4/5/6 预告第 0/1/2 句 */
+    ui_lyric_window_slots(-1, 8, s);
+    CHECK(s[0] == -1 && s[1] == -1 && s[2] == -1 && s[3] == -1 &&
+          s[4] == 0 && s[5] == 1 && s[6] == 2, "前奏 7 槽映射");
 
     /* 首句 cur=0 */
-    ui_lyric_window_slots(0, 5, s);
-    CHECK(s[0] == -1 && s[1] == -1 && s[2] == 0 && s[3] == 1 && s[4] == 2, "首句窗口映射");
+    ui_lyric_window_slots(0, 8, s);
+    CHECK(s[0] == -1 && s[1] == -1 && s[2] == -1 && s[3] == 0 &&
+          s[4] == 1 && s[5] == 2 && s[6] == 3, "首句 7 槽映射");
 
-    /* 中间 cur=2 */
-    ui_lyric_window_slots(2, 5, s);
-    CHECK(s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == 3 && s[4] == 4, "中间窗口映射");
+    /* 中间 cur=3 */
+    ui_lyric_window_slots(3, 8, s);
+    CHECK(s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == 3 &&
+          s[4] == 4 && s[5] == 5 && s[6] == 6, "中间 7 槽映射");
 
-    /* 末句 cur=4 */
-    ui_lyric_window_slots(4, 5, s);
-    CHECK(s[0] == 2 && s[1] == 3 && s[2] == 4 && s[3] == -1 && s[4] == -1, "末句窗口映射");
+    /* 末句 cur=7 */
+    ui_lyric_window_slots(7, 8, s);
+    CHECK(s[0] == 4 && s[1] == 5 && s[2] == 6 && s[3] == 7 &&
+          s[4] == -1 && s[5] == -1 && s[6] == -1, "末句 7 槽映射");
 
     /* 只有 1 句 */
     ui_lyric_window_slots(-1, 1, s);
-    CHECK(s[0] == -1 && s[1] == -1 && s[2] == -1 && s[3] == 0 && s[4] == -1, "单句前奏");
+    CHECK(s[0] == -1 && s[3] == -1 && s[4] == 0 && s[5] == -1 && s[6] == -1, "单句前奏");
 
     /* 空歌词与 NULL */
     ui_lyric_window_slots(0, 0, s);
-    CHECK(s[0] == -1 && s[2] == -1 && s[4] == -1, "0 行全 -1");
+    CHECK(s[0] == -1 && s[3] == -1 && s[6] == -1, "0 行全 -1");
     ui_lyric_window_slots(0, 5, NULL);
 
     /* 无时间戳歌词映射 */
-    ui_lyric_unsynced_slots(0, 3, s);
-    CHECK(s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == -1 && s[4] == -1, "无时间戳 3 行");
-    ui_lyric_unsynced_slots(2, 10, s);
-    CHECK(s[0] == 2 && s[1] == 3 && s[2] == 4 && s[3] == 5 && s[4] == 6, "无时间戳偏移 2");
+    ui_lyric_unsynced_slots(0, 4, s);
+    CHECK(s[0] == 0 && s[1] == 1 && s[2] == 2 && s[3] == 3 &&
+          s[4] == -1 && s[5] == -1 && s[6] == -1, "无时间戳 4 行");
+    ui_lyric_unsynced_slots(2, 12, s);
+    CHECK(s[0] == 2 && s[1] == 3 && s[2] == 4 && s[3] == 5 &&
+          s[4] == 6 && s[5] == 7 && s[6] == 8, "无时间戳偏移 2");
 }
 
 int main(void)
@@ -84,7 +90,7 @@ int main(void)
     int n = 0;
     printf("test_ui_lyric_sync:\n");
     printf("  二分查找\n"); test_find_line();    n++;
-    printf("  5槽映射\n");  test_window_slots(); n++;
+    printf("  7槽映射\n");  test_window_slots(); n++;
     if (s_fail == 0) printf("PASS (%d groups)\n", n);
     else printf("FAIL: %d\n", s_fail);
     return s_fail != 0;

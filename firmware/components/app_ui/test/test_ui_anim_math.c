@@ -15,6 +15,8 @@ static int s_fail;
 
 static void test_bars_range_and_motion(void)
 {
+    CHECK(UI_ANIM_TOTAL_W >= 320 && UI_ANIM_TOTAL_W <= 436, "音柱区总宽在 [320, 436]");
+
     uint16_t h[UI_ANIM_BAR_COUNT];
     uint16_t min_seen[UI_ANIM_BAR_COUNT];
     uint16_t max_seen[UI_ANIM_BAR_COUNT];
@@ -33,10 +35,12 @@ static void test_bars_range_and_motion(void)
         }
     }
     for (int i = 0; i < UI_ANIM_BAR_COUNT; i++) {
-        CHECK(max_seen[i] - min_seen[i] >= 20, "每根音柱都有明显律动幅度");
+        CHECK(max_seen[i] - min_seen[i] >= 24, "每根音柱都有明显律动幅度");
     }
     /* 中间主条峰值应高于最外侧条 */
-    CHECK(max_seen[3] > max_seen[0] && max_seen[3] > max_seen[6], "中间主条包络高于两侧");
+    CHECK(max_seen[UI_ANIM_BAR_CENTER] > max_seen[0] &&
+          max_seen[UI_ANIM_BAR_CENTER] > max_seen[UI_ANIM_BAR_COUNT - 1],
+          "中间主条包络高于两侧");
 
     /* 暂停态: 全部落回最小静止高度 */
     ui_anim_bars_compute(42, false, 80, h);
@@ -63,15 +67,19 @@ static void test_static_and_approach(void)
     CHECK(ui_anim_bars_static_h(99) == UI_ANIM_BAR_MIN_H, "越界下标兜底");
 
     /* 平滑收敛 */
-    uint16_t cur[UI_ANIM_BAR_COUNT] = { 100, 80, 60, 112, 40, 20, 16 };
-    uint16_t tgt[UI_ANIM_BAR_COUNT] = { 16, 16, 16, 16, 16, 16, 16 };
-    int steps = 0;
-    while (ui_anim_bars_approach(cur, tgt, 16) && steps < 20) steps++;
-    CHECK(steps > 0 && steps <= 7, "应在数步内平滑落回");
+    uint16_t cur[UI_ANIM_BAR_COUNT];
+    uint16_t tgt[UI_ANIM_BAR_COUNT];
     for (int i = 0; i < UI_ANIM_BAR_COUNT; i++) {
-        CHECK(cur[i] == 16, "收敛到目标高度");
+        cur[i] = ui_anim_bars_static_h(i);
+        tgt[i] = UI_ANIM_BAR_MIN_H;
     }
-    CHECK(!ui_anim_bars_approach(cur, tgt, 16), "已收敛后返回 false");
+    int steps = 0;
+    while (ui_anim_bars_approach(cur, tgt, 20) && steps < 20) steps++;
+    CHECK(steps > 0 && steps <= 10, "应在数步内平滑落回");
+    for (int i = 0; i < UI_ANIM_BAR_COUNT; i++) {
+        CHECK(cur[i] == UI_ANIM_BAR_MIN_H, "收敛到目标高度");
+    }
+    CHECK(!ui_anim_bars_approach(cur, tgt, 20), "已收敛后返回 false");
 
     /* 空指针防御 */
     ui_anim_bars_compute(0, true, 0, NULL);

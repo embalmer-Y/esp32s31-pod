@@ -126,6 +126,8 @@ typedef struct {
     uint8_t  battery_state;     /* ui_batt_state_t。现在没有页面读它(页面只显示百分比); 电量显示归 M4, 届时定要不要区分在不在充电 */
     bool     sd_ok;             /* TF 卡已挂载 */
     bool     time_synced;       /* 系统时间可信(SNTP/RTC/手动) */
+    uint8_t  month;             /* 月份 1~12; 0 = 还不知道(时间没同步)。主页"每日推荐"卡片显示日期用(2026-11-30 界面第三轮) */
+    uint8_t  day;               /* 日 1~31; 0 = 还不知道 */
 } ui_sys_t;
 
 /* WiFi 链路(联网状态页) */

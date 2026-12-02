@@ -19,7 +19,7 @@ extern "C" {
 /* ---- 可配置常量(对应设计稿 §9 问题 2) ---- */
 /* +1 = 手指从左往右滑 = 返回(用户 2026-11-30 定: 与手机上的习惯一致; 最初的原话是"左滑", 已改); -1 = 从右往左滑 = 返回 */
 #define UI_BACK_SWIPE_DIR        (+1)
-/* 0 = 全屏任意处起滑有效(圆屏 2 寸默认); 1 = 仅起滑边缘 UI_BACK_EDGE_PX 内有效 */
+/* 0 = 全屏任意处起滑有效(2 寸屏的默认); 1 = 仅起滑边缘 UI_BACK_EDGE_PX 内有效 */
 #define UI_BACK_EDGE_ONLY        (0)
 #define UI_BACK_EDGE_PX          (100)
 #define UI_GEST_SCREEN_W         (460)
