@@ -555,6 +555,10 @@ static void player_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_q, &m, portMAX_DELAY) != pdTRUE) continue;
         if (m.cmd == PL_CMD_PLAY) {
+            /* 空闲时来的点播: 先认"哪个歌单源"。之前这里漏了, 只有播放中换歌的那条路(apply_cmd)设过 ——
+             * 于是在别的歌单源(每日推荐 / 热门歌曲)里点的第一首歌, 播成的是上一个源里同序号的那首
+             * (2026-11-30 界面第三轮验收时发现; 播放中切源一直是对的, 所以之前的验收没撞上) */
+            s_lib_src = m.src;
             play_from(m.index);
         }
         /* 其他命令在播放的过程中就地办; 没在播的时候到了就丢掉 */
