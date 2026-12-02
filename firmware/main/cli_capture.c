@@ -68,6 +68,15 @@ static void cmd_shot(char *arg)
 
 /* ==================== 注入触摸(调界面) ==================== */
 
+/* 注入被拒的原因: 输入设备没建起来(没有人取走注入), 或上一拍注入还没走完 */
+static void inject_hint(esp_err_t err)
+{
+    if (err != ESP_ERR_INVALID_STATE) return;
+    char diag[160];
+    ui_port_touch_diag(diag, sizeof(diag));
+    printf("  被拒: %s\n", diag);
+}
+
 static void cmd_tap(char *arg)
 {
     int x = -1, y = -1;
@@ -75,7 +84,9 @@ static void cmd_tap(char *arg)
         printf("  用法: tap <x> <y>   在这个点按一下(屏幕坐标 0..459)\n");
         return;
     }
-    printf("  tap (%d, %d): %s\n", x, y, esp_err_to_name(ui_port_touch_inject(x, y, x, y, 120)));
+    esp_err_t err = ui_port_touch_inject(x, y, x, y, 120);
+    printf("  tap (%d, %d): %s\n", x, y, esp_err_to_name(err));
+    inject_hint(err);
 }
 
 static void cmd_drag(char *arg)
@@ -88,8 +99,9 @@ static void cmd_drag(char *arg)
         printf("  用法: drag <x0> <y0> <x1> <y1> [毫秒=300]   从一点拖到另一点再松开\n");
         return;
     }
-    printf("  drag (%d, %d) → (%d, %d) %d ms: %s\n", x0, y0, x1, y1, ms,
-           esp_err_to_name(ui_port_touch_inject(x0, y0, x1, y1, ms)));
+    esp_err_t err = ui_port_touch_inject(x0, y0, x1, y1, ms);
+    printf("  drag (%d, %d) → (%d, %d) %d ms: %s\n", x0, y0, x1, y1, ms, esp_err_to_name(err));
+    inject_hint(err);
 }
 
 /* ==================== 录混音器的输出(排障: "杂音"在哪一段) ====================
@@ -299,6 +311,32 @@ static void cmd_uifps(char *arg)
     printf("  (每帧的传输时间是整帧 423KB 走 QSPI 的时间, 与页面内容无关; 重绘时间随页面上控件的多少变)\n");
 }
 
+/* ==================== 开机以来的帧耗时(排障) ====================
+ * 界面锁一次最长被占多久 ≈ 最慢的一帧(刷一帧的全程持锁)。开机时建触摸输入设备要等这把锁, 等的上限必须比它长
+ * (2026-12-01: 上限 100ms 撞上首绘超时, 整次开机没有触摸)。数字在 main/ui_port_display.c 里记, 从界面就绪起算 */
+static void cmd_uistat(char *arg)
+{
+    (void)arg;
+    ui_frame_stats_t st;
+    ui_port_frame_stats(&st);
+    if (st.frames == 0) {
+        printf("  uistat: 还没有帧(屏幕没起来, 或一直在熄屏)\n");
+        return;
+    }
+    printf("  uistat: %lu 帧 | 最慢 %lu ms(开机后 %lu ms 处) | 最近一帧 %lu ms\n",
+           (unsigned long)st.frames, (unsigned long)st.max_ms, (unsigned long)st.max_at_ms,
+           (unsigned long)st.last_ms);
+    if (st.slow_count != 0) {
+        printf("  超过 100ms 的帧共 %lu 帧(先出现的 %lu 帧: 耗时 ms @ 开机后 ms):\n   ",
+               (unsigned long)st.slow_count, (unsigned long)st.slow_n);
+        for (uint32_t i = 0; i < st.slow_n; i++) {
+            printf(" %lu@%lu", (unsigned long)st.slow_ms[i], (unsigned long)st.slow_at[i]);
+        }
+        printf("\n");
+    }
+    printf("  (一帧 = 重绘 + 整帧传输, 全程持着界面锁; 等锁的超时要比最慢的一帧长)\n");
+}
+
 /* ==================== 命令表 ==================== */
 
 const cli_cmd_t cli_capture_cmds[] = {
@@ -313,5 +351,6 @@ const cli_cmd_t cli_capture_cmds[] = {
     CLI_CMD("tap", "<x> <y>", "注入一次点按", cmd_tap),
     CLI_CMD("drag", "<x0> <y0> <x1> <y1> [毫秒]", "注入一次拖动(没有手指也能调界面)", cmd_drag),
     CLI_CMD("uifps", "[毫秒]", "连续整屏重绘, 报每秒帧数与每帧耗时(测当前显示的那一页; 做动画之前先看它)", cmd_uifps),
+    CLI_CMD("uistat", NULL, "开机以来的帧数与最慢的一帧(≈ 界面锁一次最长被占多久)", cmd_uistat),
     CLI_END
 };

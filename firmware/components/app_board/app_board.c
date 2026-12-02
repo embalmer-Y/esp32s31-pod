@@ -251,7 +251,12 @@ static void key_service(board_key_t *k)
     switch (board_key_feed(k, drv_board_btn_pressed(), TICK_MS)) {
         case BOARD_KEY_EVT_DOWN:  s_key_down[CUBE_KEY_BOTTOM] = true;  break;
         case BOARD_KEY_EVT_UP:    s_key_down[CUBE_KEY_BOTTOM] = false; break;
-        case BOARD_KEY_EVT_CLICK: publish_key(CUBE_KEY_BOTTOM, CUBE_KEY_CLICK); break;
+        /* 短按松开(CLICK)同样是"没按住"。原来只认长按之后的 UP, 短按过一次 `key` 命令就一直报按住
+         * (2026-12-01 查触摸问题时被它误导过一阵) */
+        case BOARD_KEY_EVT_CLICK:
+            s_key_down[CUBE_KEY_BOTTOM] = false;
+            publish_key(CUBE_KEY_BOTTOM, CUBE_KEY_CLICK);
+            break;
         case BOARD_KEY_EVT_LONG:  publish_key(CUBE_KEY_BOTTOM, CUBE_KEY_LONG_PRESS); break;
         default: break;
     }

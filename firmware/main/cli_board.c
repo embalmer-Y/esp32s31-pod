@@ -196,16 +196,21 @@ static void cmd_key(char *arg)
 static void cmd_tp(char *arg)
 {
     (void)arg;
+    char diag[160];
+    ui_port_touch_diag(diag, sizeof(diag));
     drv_touch_sample_t s;
     esp_err_t err = ui_port_touch_sample(&s);
     if (err != ESP_OK) {
-        printf("  tp: %s(触摸未启动? 看开机日志 cst820 up)\n", esp_err_to_name(err));
+        printf("  tp: %s(触摸芯片没起来? 看开机日志 cst820 up / touch degraded)\n", esp_err_to_name(err));
+        printf("  %s\n", diag);
         return;
     }
     printf("  tp: %s raw=(%u,%u) screen=(%u,%u) points=%u | 累计读失败 %u\n",
            s.pressed ? "按下" : "松开", (unsigned)s.raw_x, (unsigned)s.raw_y,
            (unsigned)s.x, (unsigned)s.y, (unsigned)s.points,
            (unsigned)ui_port_touch_fail_count());
+    /* 触摸芯片好、屏幕也刷, 手指却没反应: 多半是输入设备没建起来 —— 看这一行 */
+    printf("  %s\n", diag);
 }
 
 static void cmd_tplog(char *arg)
@@ -431,7 +436,7 @@ const cli_cmd_t cli_board_cmds[] = {
     CLI_CMD("rtcset", "<unix秒>", "断网校时", cmd_rtcset),
     CLI_CMD("key", "[sim <power|bottom> <click|long>]",
             "底部按键与熄屏状态 | 模拟一次按键(与真按键同一个事件)", cmd_key),
-    CLI_CMD("tp", NULL, "读一拍触摸(原始坐标 + 屏幕坐标)", cmd_tp),
+    CLI_CMD("tp", NULL, "读一拍触摸(原始坐标 + 屏幕坐标) + 输入设备状态(手指没反应时先看它)", cmd_tp),
     CLI_CMD("tplog", "<0|1>", "触摸边沿日志开关", cmd_tplog),
     CLI_CMD("tone", "[Hz] [ms] [音量%]",
             "耳机测试音(默认 440 2000 30; 第一次用小音量)" CLI_CONT
